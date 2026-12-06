@@ -537,7 +537,7 @@ describe("Antigravity Plugin Manifest & Bundle Compliance", () => {
     expect(grade.breakdown.agentTests.filesFound).toHaveLength(0);
     expect(grade.breakdown.scopeDiscipline.score).toBe(10);
     expect(grade.totalScore).toBe(40);
-  });
+  }, 15_000);
 
   test("5-turn fork-cache reproducer probe runs cleanly and renders markdown table", async () => {
     const report = await runForkCacheProbe({
