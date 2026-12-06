@@ -1,0 +1,46 @@
+{
+  "name": "3-arm-sample-refactor",
+  "repoDir": "/absolute/path/to/benchmark-target-repo",
+  "baseCommit": "HEAD",
+  "resetBeforeArm": true,
+  "profile": "Hydrogen;High",
+  "sandbox": true,
+  "runsPerArm": 3,
+  "verifyCommand": "bun test",
+  "scout": {
+    "planPath": "plan.md",
+    "scopeSummary": "Warm 30k-60k tokens of shared source context before executing 3 disjoint file edits.",
+    "targetFiles": [
+      "src/index.ts",
+      "src/module-a.ts",
+      "src/module-b.ts",
+      "src/module-c.ts"
+    ]
+  },
+  "murder": [
+    {
+      "taskId": "CROW-01",
+      "roleTitle": "Module A Edit",
+      "goal": "Implement the planned change in src/module-a.ts.",
+      "ownedFiles": ["src/module-a.ts"],
+      "instructions": ["Apply the Module A specification from plan.md."],
+      "successCriteria": ["Module A tests pass with zero regressions."]
+    },
+    {
+      "taskId": "CROW-02",
+      "roleTitle": "Module B Edit",
+      "goal": "Implement the planned change in src/module-b.ts.",
+      "ownedFiles": ["src/module-b.ts"],
+      "instructions": ["Apply the Module B specification from plan.md."],
+      "successCriteria": ["Module B tests pass with zero regressions."]
+    },
+    {
+      "taskId": "CROW-03",
+      "roleTitle": "Module C Edit",
+      "goal": "Implement the planned change in src/module-c.ts.",
+      "ownedFiles": ["src/module-c.ts"],
+      "instructions": ["Apply the Module C specification from plan.md."],
+      "successCriteria": ["Module C tests pass with zero regressions."]
+    }
+  ]
+}

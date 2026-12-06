@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111422"/>
+      <stop offset="100%" stop-color="#07080E"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="48" y1="48" x2="216" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer ~10% transparent margin preserved; dark obsidian squircle reads cleanly on Light and Dark themes -->
+  <rect x="24" y="24" width="208" height="208" rx="46" fill="url(#bgGrad)" stroke="#6366F1" stroke-opacity="0.55" stroke-width="3"/>
+
+  <!-- Subtle orbital radar rings echoing Crowd OS -->
+  <circle cx="128" cy="128" r="78" stroke="#6366F1" stroke-opacity="0.24" stroke-width="2" stroke-dasharray="18 10 6 10"/>
+  <circle cx="128" cy="128" r="56" stroke="#818CF8" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <!-- Fork branches (Scout -> Murder fan-out) in signature Crow-d indigo -->
+  <path d="M126 156 L126 176 M126 176 L88 192 M126 176 L126 196 M126 176 L164 192" stroke="url(#accentGrad)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="88" cy="192" r="5.5" fill="#818CF8"/>
+  <circle cx="126" cy="196" r="5.5" fill="#6366F1"/>
+  <circle cx="164" cy="192" r="5.5" fill="#818CF8"/>
+
+  <!-- Minimalist white Corvid silhouette (facing left-to-right alert stance) -->
+  <path
+    d="M156 80
+       C146 66, 124 64, 112 76
+       L96 78
+       L108 86
+       C104 98, 108 112, 118 122
+       L90 150
+       L106 150
+       L126 138
+       L134 156
+       L148 152
+       L144 134
+       C158 126, 168 108, 166 92
+       C165 87, 161 83, 156 80 Z"
+    fill="#F8FAFC"
+  />
+  <!-- Wing feather accent slit -->
+  <path d="M120 112 L152 100" stroke="#0B0D14" stroke-width="3.5" stroke-linecap="round"/>
+  <!-- Alert corvid eye in indigo accent -->
+  <circle cx="122" cy="82" r="3.6" fill="#6366F1"/>
+
+  <!-- Accented 'd' spark mark top-right (Crow + d = Crowd) -->
+  <g transform="translate(174 52)">
+    <path d="M14 0 L14 26 M14 14 C14 9, 9 7, 5 9 C1 11, 1 21, 5 23 C9 25, 14 23, 14 18" stroke="#818CF8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1,0 +1,36 @@
+{
+  "name": "@crowded-space/agy-crowd-control",
+  "version": "0.1.0",
+  "description": "Zero-copy KV-cache orchestration plugin for Antigravity: Master -> Scout -> Fork -> Murder (Crows) over agy acp.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "crowded-space",
+    "url": "https://github.com/crowded-space"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/crowded-space/agy-crowd-control.git"
+  },
+  "homepage": "https://github.com/crowded-space/agy-crowd-control",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "bun x tsc --noEmit",
+    "test": "bun test",
+    "orchestrate": "bun run src/cli/orchestrate.ts",
+    "doctor": "bun run src/cli/orchestrate.ts doctor",
+    "mcp": "bun run src/mcp/server.ts",
+    "benchmark": "bun run benchmarks/run-benchmark.ts",
+    "probe:fork-cache": "bun run benchmarks/probe-fork-cache.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "crowd-control",
+  "displayName": "Crowd-Control",
+  "version": "0.1.0",
+  "description": "Zero-copy KV-cache orchestration for Antigravity: warm context once with a Scout, then fan out a parallel Murder of Crows over agy acp.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Use /crowd-control to decompose this task into a Scout and parallel Murder of Crows",
+    "Run a Crowd-Control environment doctor check for agy acp and open the Murder Monitor",
+    "Plan a multi-file refactor with strict Control-Plane separation and warm KV forking"
+  ],
+  "author": {
+    "name": "crowded-space",
+    "url": "https://github.com/crowded-space"
+  },
+  "homepage": "https://github.com/crowded-space/agy-crowd-control",
+  "repository": "https://github.com/crowded-space/agy-crowd-control",
+  "license": "MIT",
+  "keywords": [
+    "orchestration",
+    "acp",
+    "kv-cache",
+    "subagents",
+    "parallel",
+    "murder",
+    "crowd-control",
+    "crowded-space"
+  ]
+}
