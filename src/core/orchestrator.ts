@@ -2,7 +2,9 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { AcpClient, type AcpSessionUpdateEvent, type AcpUsageSnapshot } from "./acp-client.js";
 import { findAgyBinary, getDefaultDataDir, getInstallCommand } from "./env.js";
+import { fetchLiveQuota } from "./quota.js";
 import {
+  buildColdCrowPrompt,
   buildCrowPrompt,
   buildScoutPrompt,
   checkDisjointFileOwnership,
@@ -167,6 +169,7 @@ export class MurderOrchestrator {
 
     const state: MurderRunState = {
       runId,
+      executionMode: "scout-fork",
       workspaceDir,
       profile: profileSpec.profile,
       createdAt: new Date().toISOString(),
@@ -222,6 +225,7 @@ export class MurderOrchestrator {
     ctx.client = client;
     this.activeRuns.set(runId, ctx);
     this.store.saveRunState(state);
+    this.captureRunQuotaAsync(ctx, "before");
 
     const startedMs = Date.now();
     try {
@@ -379,7 +383,7 @@ export class MurderOrchestrator {
 
     // 2. Dispatch all forked Crows in parallel!
     for (const { crow, contract } of newlyForked) {
-      const p = this.executeCrow(ctx, crow, contract, crowTimeoutMs);
+      const p = this.executeCrow(ctx, crow, buildCrowPrompt(contract), crowTimeoutMs);
       ctx.activeCrowPromises.set(crow.taskId, p);
     }
 
@@ -388,6 +392,179 @@ export class MurderOrchestrator {
     }
 
     return ctx.state;
+  }
+
+  /**
+   * Original Concept (Master-Worker, NO Scout / NO session/fork):
+   * Directly spawns N independent cold `session/new` Crows in parallel on the chosen profile.
+   */
+  async dispatchColdMurder(
+    params: {
+      workspaceDir: string;
+      contracts: CrowContract[];
+      profileSpec?: ProfileSpec;
+      planPath?: string;
+      planText?: string;
+      sharedFiles?: string[];
+      wait?: boolean;
+      maxWaitMs?: number;
+      closeWhenDone?: boolean;
+    },
+    options: ManifestOptions = {},
+  ): Promise<{ done: boolean; state: MurderRunState }> {
+    const workspaceDir = path.resolve(params.workspaceDir);
+    const profileSpec = params.profileSpec ?? { profile: DEFAULT_MURDER_PROFILE };
+    const contracts = params.contracts;
+    if (contracts.length === 0) {
+      throw new Error("Direct Murder requires at least one Crow contract.");
+    }
+
+    const allowOverlap = options.allowFileOverlap ?? false;
+    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
+    if (!overlapCheck.passed) {
+      throw new Error(overlapCheck.detail);
+    }
+
+    const runId = makeRunId();
+    const { runDir, dashboardPath, acpLogPath } = this.store.initRunDirectory(
+      runId,
+      workspaceDir,
+      options.mirrorToWorkspace ?? true,
+    );
+
+    const agyCommand = options.agyCommand ?? findAgyBinary();
+    if (!agyCommand) {
+      throw new Error(
+        `Antigravity CLI (\`agy\`) was not found. Install v1.5.23+ with:\n  ${getInstallCommand()}\nThen authenticate with \`agy acp --login\`.`,
+      );
+    }
+
+    const acpArgs = options.agyArgs ? [...options.agyArgs] : ["acp"];
+    if (!options.agyArgs) {
+      acpArgs.push("--log-file", acpLogPath);
+      if (options.sandbox) acpArgs.push("--sandbox");
+      if (options.dangerouslySkipPermissions) acpArgs.push("--dangerously-skip-permissions");
+      if (options.agent) acpArgs.push("--agent", options.agent);
+    }
+
+    const skippedScout: SessionState = {
+      id: "scout",
+      role: "scout",
+      taskId: "SCOUT",
+      title: "Scout (Skipped — Direct Cold Mode)",
+      status: "SKIPPED",
+      ownedFiles: [],
+      touchedFiles: [],
+      toolCalls: [],
+      telemetry: createEmptyTelemetry(),
+      lastActivity: "Skipped (Original Concept direct cold distribution)",
+    };
+
+    const state: MurderRunState = {
+      runId,
+      executionMode: "direct-cold",
+      workspaceDir,
+      profile: profileSpec.profile,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: "INITIALIZING",
+      hygieneChecks: [overlapCheck],
+      scout: skippedScout,
+      crows: [],
+      runDir,
+      dashboardPath,
+      acpLogPath,
+    };
+
+    const sessionByAcpId = new Map<string, SessionState>();
+    const ctx: ActiveRunContext = {
+      state,
+      client: null as unknown as AcpClient,
+      sessionByAcpId,
+      options,
+      activeCrowPromises: new Map(),
+    };
+
+    const client = new AcpClient({
+      command: agyCommand,
+      args: acpArgs,
+      cwd: workspaceDir,
+      permissionPolicy: "auto_allow",
+      onSessionUpdate: (evt) => this.handleSessionUpdate(ctx, evt),
+    });
+
+    ctx.client = client;
+    this.activeRuns.set(runId, ctx);
+    this.store.saveRunState(state);
+    this.captureRunQuotaAsync(ctx, "before");
+
+    const crowTimeoutMs = options.crowTimeoutMs ?? 300_000;
+
+    try {
+      await client.start();
+
+      const coldSessions: Array<{ crow: SessionState; contract: CrowContract }> = [];
+      for (const contract of contracts) {
+        const crowId = contract.taskId;
+        const crowState: SessionState = {
+          id: crowId,
+          role: contract.isVerifier ? "verifier" : "crow",
+          taskId: contract.taskId,
+          title: contract.roleTitle,
+          status: "PENDING",
+          startedAt: new Date().toISOString(),
+          ownedFiles: contract.ownedFiles,
+          touchedFiles: [],
+          toolCalls: [],
+          telemetry: createEmptyTelemetry(),
+          transcriptPath: this.store.getTranscriptPath(runId, crowId),
+          lastActivity: "Opening cold session/new...",
+        };
+        state.crows.push(crowState);
+
+        const sess = await client.newSession(workspaceDir);
+        crowState.acpSessionId = sess.sessionId;
+        sessionByAcpId.set(sess.sessionId, crowState);
+
+        const resolved = await client.applyProfile(sess, profileSpec);
+        if (!state.resolvedModelId) state.resolvedModelId = resolved.resolvedModelId;
+        if (!state.resolvedThinkingLevel) state.resolvedThinkingLevel = resolved.resolvedThinkingLevel;
+
+        coldSessions.push({ crow: crowState, contract });
+      }
+
+      state.status = "MURDER_RUNNING";
+      this.store.saveRunState(state);
+
+      for (const { crow, contract } of coldSessions) {
+        const promptText = buildColdCrowPrompt(contract, {
+          planPath: params.planPath,
+          planText: params.planText,
+          sharedFiles: params.sharedFiles,
+        });
+        const p = this.executeCrow(ctx, crow, promptText, crowTimeoutMs);
+        ctx.activeCrowPromises.set(crow.taskId, p);
+      }
+
+      let done = false;
+      if (params.wait !== false) {
+        const awaited = await this.waitMurder(runId, params.maxWaitMs ?? crowTimeoutMs + 10_000);
+        done = awaited.done;
+      }
+
+      if (done && params.closeWhenDone) {
+        await this.closeRun(runId);
+      }
+
+      return { done, state: this.getRunState(runId) ?? state };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      state.status = "FAILED";
+      state.error = msg;
+      this.store.saveRunState(state);
+      await this.closeRun(runId);
+      throw err;
+    }
   }
 
   /**
@@ -506,15 +683,16 @@ export class MurderOrchestrator {
   private async executeCrow(
     ctx: ActiveRunContext,
     crow: SessionState,
-    contract: CrowContract,
+    promptText: string,
     timeoutMs: number,
   ): Promise<void> {
     const startedMs = Date.now();
     crow.status = "RUNNING";
-    crow.lastActivity = "Executing post-fork Crow contract...";
+    crow.lastActivity =
+      ctx.state.executionMode === "direct-cold"
+        ? "Executing direct cold Crow contract..."
+        : "Executing post-fork Crow contract...";
     this.store.saveRunState(ctx.state);
-
-    const promptText = buildCrowPrompt(contract);
 
     // Law #4 soft warning timer at 3 minutes
     const softWarnTimer = setTimeout(() => {
@@ -559,6 +737,7 @@ export class MurderOrchestrator {
       ctx.activeCrowPromises.delete(crow.taskId);
       if (ctx.state.crows.every((c) => isTerminalStatus(c.status))) {
         this.finalizeRunStatus(ctx.state);
+        this.captureRunQuotaAsync(ctx, "after");
       }
       this.store.saveRunState(ctx.state);
     }
@@ -659,6 +838,17 @@ export class MurderOrchestrator {
     }
   }
 
+  private captureRunQuotaAsync(ctx: ActiveRunContext, phase: "before" | "after"): void {
+    // Skip real `agy /usage` shelling when running against custom/mock ACP binaries in tests
+    if (ctx.options.agyArgs) return;
+    if (phase === "after" && ctx.state.quota?.after) return;
+    void fetchLiveQuota({ agyCommand: ctx.options.agyCommand }).then((snap) => {
+      if (!snap) return;
+      ctx.state.quota = { ...(ctx.state.quota ?? {}), [phase]: snap };
+      this.store.saveRunState(ctx.state);
+    });
+  }
+
   private finalizeRunStatus(state: MurderRunState): void {
     if (state.status === "CANCELLED") return;
     const statuses = state.crows.map((c) => c.status);
@@ -675,6 +865,7 @@ export class MurderOrchestrator {
 function isTerminalStatus(status: SessionState["status"]): boolean {
   return (
     status === "COMPLETED" ||
+    status === "SKIPPED" ||
     status === "BLOCKED" ||
     status === "FAILED" ||
     status === "PARTIAL" ||

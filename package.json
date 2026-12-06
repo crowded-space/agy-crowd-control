@@ -21,7 +21,11 @@
     "doctor": "bun run src/cli/orchestrate.ts doctor",
     "mcp": "bun run src/mcp/server.ts",
     "benchmark": "bun run benchmarks/run-benchmark.ts",
-    "probe:fork-cache": "bun run benchmarks/probe-fork-cache.ts"
+    "benchmark:3arm": "bun run benchmarks/run-3arm-benchmark.ts",
+    "grade": "bun run benchmarks/rubric/grade-fixture.ts",
+    "brand:generate": "bun run scripts/generate-brand-assets.ts",
+    "probe:fork-cache": "bun run benchmarks/probe-fork-cache.ts",
+    "probe:pingpong": "bun run benchmarks/probe-inline-orchestrator.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

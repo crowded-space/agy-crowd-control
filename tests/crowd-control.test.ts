@@ -14,8 +14,16 @@ import {
   parseProfileSpec,
 } from "../src/core/hygiene.js";
 import { MurderOrchestrator } from "../src/core/orchestrator.js";
+import { parseAgyUsageOutput } from "../src/core/quota.js";
 import { createCrowdControlMcpServer, MONITOR_URI } from "../src/mcp/server.js";
+import {
+  computeInlineNeonBreakevenShare,
+  emulateArmCostUsd,
+  GEMINI_4_API_RATES,
+  projectArm2StarCostUsd,
+} from "../benchmarks/pricing.js";
 import { renderProbeMarkdown, runForkCacheProbe } from "../benchmarks/probe-fork-cache.js";
+import { gradeFixtureWorkspace } from "../benchmarks/rubric/grade-fixture.js";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const MOCK_ACP_SCRIPT = path.join(REPO_ROOT, "tests", "mock-acp-server.ts");
@@ -25,6 +33,45 @@ function makeTempDir(prefix: string): string {
 }
 
 describe("Fork Hygiene & Core Primitives", () => {
+  test("parses agy /usage JSON into 5-hour and weekly quota buckets", () => {
+    const sample = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  window: "weekly",
+                  remaining_fraction: 0.65596,
+                  reset_time: "2026-12-13T05:56:31Z",
+                  description: "Weekly limit",
+                },
+                {
+                  id: "gemini-5h",
+                  window: "5h",
+                  remaining_fraction: 0.57094,
+                  reset_time: "2026-12-06T17:47:23Z",
+                  description: "Five hour limit",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const parsed = parseAgyUsageOutput(sample, "2026-12-06T15:55:00Z");
+    expect(parsed).not.toBeNull();
+    expect(parsed?.fiveHour?.remainingPct).toBe(57.1);
+    expect(parsed?.fiveHour?.resetAt).toBe("2026-12-06T17:47:23Z");
+    expect(parsed?.weekly?.remainingPct).toBe(65.6);
+    expect(parsed?.weekly?.resetAt).toBe("2026-12-13T05:56:31Z");
+    expect(parseAgyUsageOutput("not json")).toBeNull();
+  });
+
   test("parses exact Murder profiles (Hydrogen;High, Hydrogen;Medium, Hydrogen;xHigh)", () => {
     const def = parseProfileSpec("Hydrogen;High");
     expect(def.modelQuery).toBe("hydrogen");
@@ -302,9 +349,24 @@ describe("MCP-to-ACP Server, Murder Monitor MCP App & Recursion Guard", () => {
         ],
       });
 
+      // Only `crowd_control_monitor` (which accepts `{}`) should register Antigravity UI entrypoints
+      const entrypointTools = tools.filter((t) => {
+        const meta = t._meta as Record<string, unknown> | undefined;
+        const agyUi = meta?.["com.google.antigravity/ui"] as Record<string, unknown> | undefined;
+        return Array.isArray(agyUi?.entrypoints) && agyUi.entrypoints.length > 0;
+      });
+      expect(entrypointTools.map((t) => t.name)).toEqual(["crowd_control_monitor"]);
+
       const appOnlyTool = tools.find((t) => t.name === "crowd_control_app_get_transcript");
       expect(appOnlyTool).toBeDefined();
       expect(((appOnlyTool?._meta as Record<string, unknown>)?.ui as Record<string, unknown>)?.visibility).toEqual(["app"]);
+
+      const quotaAppTool = tools.find((t) => t.name === "crowd_control_app_get_quota");
+      expect(quotaAppTool).toBeDefined();
+      expect(((quotaAppTool?._meta as Record<string, unknown>)?.ui as Record<string, unknown>)?.visibility).toEqual(["app"]);
+
+      const quotaCall = await client.callTool({ name: "crowd_control_app_get_quota", arguments: {} });
+      expect(quotaCall.isError).toBeFalsy();
 
       // 2. Check UI resource MIME & HTML payload
       const resRead = await client.readResource({ uri: MONITOR_URI });
@@ -373,6 +435,52 @@ describe("MCP-to-ACP Server, Murder Monitor MCP App & Recursion Guard", () => {
       expect(transcriptData.transcript).toContain("STATUS: COMPLETED");
       expect(transcriptData.transcript).toContain("TASK_ID: CROW-MCP-1");
 
+      // 6. Original Concept direct cold dispatch (no Scout, no session/fork) on Hydrogen;low
+      const coldRes = await client.callTool({
+        name: "crowd_control_dispatch_cold",
+        arguments: {
+          workspaceDir: tmpWork,
+          profile: "Hydrogen;low",
+          sharedFiles: ["docs/SPEC.md"],
+          wait: true,
+          closeWhenDone: true,
+          crows: [
+            {
+              taskId: "CROW-COLD-1",
+              roleTitle: "Cold Crow 1",
+              goal: "Implement module 1",
+              ownedFiles: ["src/mod-1.ts"],
+              instructions: ["Implement mod 1"],
+              successCriteria: ["Mod 1 passes"],
+            },
+            {
+              taskId: "CROW-COLD-2",
+              roleTitle: "Cold Crow 2",
+              goal: "Implement module 2",
+              ownedFiles: ["src/mod-2.ts"],
+              instructions: ["Implement mod 2"],
+              successCriteria: ["Mod 2 passes"],
+            },
+          ],
+        },
+      });
+      expect(coldRes.isError).toBeFalsy();
+      const coldStructured = coldRes.structuredContent as {
+        done: boolean;
+        run: {
+          executionMode: string;
+          resolvedThinkingLevel: string;
+          scout: { status: string };
+          crows: Array<{ telemetry: { turn1CacheHitPct: number } }>;
+        };
+      };
+      expect(coldStructured.done).toBe(true);
+      expect(coldStructured.run.executionMode).toBe("direct-cold");
+      expect(coldStructured.run.resolvedThinkingLevel).toBe("low");
+      expect(coldStructured.run.scout.status).toBe("SKIPPED");
+      expect(coldStructured.run.crows).toHaveLength(2);
+      expect(coldStructured.run.crows[0].telemetry.turn1CacheHitPct).toBe(0);
+
       await orchestrator.closeAll();
       await client.close();
       await server.close();
@@ -408,9 +516,27 @@ describe("Antigravity Plugin Manifest & Bundle Compliance", () => {
     );
     expect(skillMd).toMatch(/^---\r?\nname:\s*crowd-control\r?\n/);
 
+    const directSkillMd = readFileSync(
+      path.join(REPO_ROOT, "skills", "crowd-control-direct", "SKILL.md"),
+      "utf8",
+    );
+    expect(directSkillMd).toMatch(/^---\r?\nname:\s*crowd-control-direct\r?\n/);
+
     const rulesMd = readFileSync(path.join(REPO_ROOT, "rules", "AGENTS.md"), "utf8");
     expect(Buffer.byteLength(rulesMd, "utf8")).toBeLessThan(24_000);
     expect(rulesMd).toContain("Hydrogen;High");
+    expect(rulesMd).toContain("crowd-control-direct");
+  });
+
+  test("external grader scores unimplemented corvus-ledger fixture cleanly with 0 false positives", async () => {
+    const grade = await gradeFixtureWorkspace(path.join(REPO_ROOT, "benchmarks", "fixture-repo"));
+    expect(grade.breakdown.typecheck.score).toBe(15);
+    expect(grade.breakdown.baselineRegression.score).toBe(15);
+    expect(grade.breakdown.hiddenBehavioral.passedCount).toBe(0);
+    expect(grade.breakdown.hiddenBehavioral.totalCount).toBe(30);
+    expect(grade.breakdown.agentTests.filesFound).toHaveLength(0);
+    expect(grade.breakdown.scopeDiscipline.score).toBe(10);
+    expect(grade.totalScore).toBe(40);
   });
 
   test("5-turn fork-cache reproducer probe runs cleanly and renders markdown table", async () => {
@@ -426,5 +552,71 @@ describe("Antigravity Plugin Manifest & Bundle Compliance", () => {
     const md = renderProbeMarkdown(report);
     expect(md).toContain("Fork-Cache Probe Results");
     expect(md).toContain("F1 Turn 1 (forked)");
+  });
+
+  test("Gemini 4 Neon & Hydrogen API cost emulation computes exact USD and Arm 2* savings", () => {
+    expect(GEMINI_4_API_RATES.neon.uncachedInputPerMillion).toBe(3.0);
+    expect(GEMINI_4_API_RATES.neon.cachedReadPerMillion).toBe(0.15);
+    expect(GEMINI_4_API_RATES.neon.outputPerMillion).toBe(15.0);
+    expect(GEMINI_4_API_RATES.hydrogen.uncachedInputPerMillion).toBe(1.5);
+    expect(GEMINI_4_API_RATES.hydrogen.cachedReadPerMillion).toBe(0.075);
+    expect(GEMINI_4_API_RATES.hydrogen.outputPerMillion).toBe(7.5);
+
+    const pocCost = emulateArmCostUsd({
+      arm: "poc",
+      mainModel: "gemini-4-neon-medium",
+      crowProfile: "Hydrogen;low",
+      main: { inputTokens: 100_000, cacheReadTokens: 200_000, outputTokens: 10_000 },
+      murder: {
+        scoutInputTokens: 20_000,
+        scoutCacheReadTokens: 10_000,
+        scoutOutputTokens: 1_000,
+        scoutContextTokens: 22_050,
+        crowCount: 3,
+        crowInputTokens: 100_000,
+        crowCacheReadTokens: 300_000,
+        crowOutputTokens: 20_000,
+      },
+    });
+    // Master Neon: 0.30 + 0.03 + 0.15 = 0.48
+    expect(pocCost.mainUsd.totalUsd).toBeCloseTo(0.48, 6);
+    // Murder Hydrogen: 0.12*1.5 + 0.31*0.075 + 0.021*7.5 = 0.18 + 0.02325 + 0.1575 = 0.36075
+    expect(pocCost.murderUsd.totalUsd).toBeCloseTo(0.36075, 6);
+    expect(pocCost.combinedUsd.totalUsd).toBeCloseTo(0.84075, 6);
+
+    const arm2Star = projectArm2StarCostUsd({
+      arm: "poc",
+      mainModel: "gemini-4-neon-medium",
+      crowProfile: "Hydrogen;low",
+      main: { inputTokens: 100_000, cacheReadTokens: 200_000, outputTokens: 10_000 },
+      murder: {
+        scoutInputTokens: 20_000,
+        scoutCacheReadTokens: 10_000,
+        scoutOutputTokens: 1_000,
+        scoutContextTokens: 22_050,
+        crowCount: 3,
+        crowInputTokens: 100_000,
+        crowCacheReadTokens: 300_000,
+        crowOutputTokens: 20_000,
+      },
+    });
+    // Saved tokens: (22050 - 2050) * 3 = 60,000 Hydrogen tokens @ $1.425/1M = $0.0855
+    expect(arm2Star.savedUncachedTokens).toBe(60_000);
+    expect(arm2Star.savedUsd).toBeCloseTo(0.0855, 6);
+    expect(arm2Star.projectedTotalUsd).toBeCloseTo(0.84075 - 0.0855, 6);
+
+    // Inline orchestrator bounds & break-even Neon share
+    const inlineCost = emulateArmCostUsd({
+      arm: "inline",
+      mainModel: "gemini-pro-orchestrator-neon",
+      crowProfile: null,
+      main: { inputTokens: 100_000, cacheReadTokens: 400_000, outputTokens: 40_000 },
+      murder: null,
+    });
+    // 100% Neon: 0.30 + 0.06 + 0.60 = 0.96; 100% H2: 0.48; 50/50: 0.72
+    expect(inlineCost.inlineOrchestratorBounds?.neon100Usd).toBeCloseTo(0.96, 6);
+    expect(inlineCost.inlineOrchestratorBounds?.blend50Usd).toBeCloseTo(0.72, 6);
+    expect(inlineCost.inlineOrchestratorBounds?.hydrogen100Usd).toBeCloseTo(0.48, 6);
+    expect(computeInlineNeonBreakevenShare(0.6, 0.48)).toBeCloseTo(0.25, 6);
   });
 });

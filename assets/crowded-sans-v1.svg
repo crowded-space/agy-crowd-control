@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 1000" width="920" height="1000" role="img" aria-label="Crowded-Sans v1 SVG Font Index">
+  <rect width="920" height="1000" fill="#000000" />
+
+  <g fill="none" stroke="#FFFFFF" stroke-width="9.5" stroke-linecap="butt" stroke-linejoin="round">
+    <g transform="translate(227, 22) scale(0.78)">
+      <path transform="translate(0,0)" d="M 68,18 H 18 Q 0,18 0,36 V 68 Q 0,86 18,86 H 68" />
+      <path transform="translate(90,0)" d="M 0,86 V 53 Q 0,38 15,38 H 42" />
+      <path transform="translate(148,0)" d="M 15,38 H 43 Q 58,38 58,53 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 Z" />
+      <path transform="translate(228,0)" d="M 2,38 L 18,86 H 24 L 39,42 L 54,86 H 60 L 76,38" />
+      <path transform="translate(326,0)" stroke="#635BFF" d="M 58,18 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 H 58" />
+      <path transform="translate(440,0)" d="M 18,18 H 52 Q 70,18 70,36 V 68 Q 70,86 52,86 H 18 Q 0,86 0,68 V 36 Q 0,18 18,18 Z" />
+      <path transform="translate(532,0)" d="M 64,18 H 18 Q 0,18 0,35 Q 0,52 18,52 H 48 Q 66,52 66,69 Q 66,86 48,86 H 2" />
+    </g>
+
+    <g transform="translate(106, 108) scale(0.78)">
+      <path transform="translate(0,0)" d="M 68,18 H 18 Q 0,18 0,36 V 68 Q 0,86 18,86 H 68" />
+      <path transform="translate(90,0)" d="M 0,86 V 53 Q 0,38 15,38 H 42" />
+      <path transform="translate(148,0)" d="M 15,38 H 43 Q 58,38 58,53 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 Z" />
+      <path transform="translate(228,0)" d="M 2,38 L 18,86 H 24 L 39,42 L 54,86 H 60 L 76,38" />
+      <path transform="translate(326,0)" stroke="#635BFF" d="M 58,18 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 H 58" />
+      <path transform="translate(440,0)" d="M 68,18 H 18 Q 0,18 0,36 V 68 Q 0,86 18,86 H 68" />
+      <path transform="translate(530,0)" d="M 15,38 H 43 Q 58,38 58,53 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 Z" />
+      <path transform="translate(610,0)" d="M 0,86 V 38 H 41 Q 56,38 56,53 V 86" />
+      <path transform="translate(688,0)" d="M 12,18 V 73 Q 12,86 25,86 H 40 M 0,38 H 38" />
+      <path transform="translate(746,0)" d="M 0,86 V 53 Q 0,38 15,38 H 42" />
+      <path transform="translate(804,0)" d="M 15,38 H 43 Q 58,38 58,53 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 Z" />
+      <path transform="translate(884,0)" d="M 4,18 V 73 Q 4,86 17,86 H 24" />
+    </g>
+
+    <g transform="translate(200, 194) scale(0.78)">
+      <path transform="translate(0,0)" d="M 0,86 V 18 H 8 L 58,86 H 66 V 18" />
+      <path transform="translate(88,0)" d="M 6,38 V 86 M 6,18 V 27" />
+      <path transform="translate(118,0)" d="M 12,18 V 73 Q 12,86 25,86 H 40 M 0,38 H 38" />
+      <path transform="translate(176,0)" d="M 54,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 H 41 Q 56,38 56,53 V 62 H 0" />
+      <path transform="translate(254,0)" d="M 0,18 V 86 M 0,38 H 41 Q 56,38 56,53 V 86" />
+      <path transform="translate(332,0)" d="M 0,38 V 71 Q 0,86 15,86 H 56 V 38" />
+      <path transform="translate(410,0)" d="M 0,86 V 38 H 41 Q 56,38 56,53 V 86" />
+      <path transform="translate(488,0)" d="M 12,18 V 73 Q 12,86 25,86 H 40 M 0,38 H 38" />
+      <path transform="translate(546,0)" d="M 54,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 H 41 Q 56,38 56,53 V 62 H 0" />
+      <path transform="translate(624,0)" d="M 0,86 V 53 Q 0,38 15,38 H 42" />
+    </g>
+  </g>
+
+  <line x1="60" y1="294" x2="860" y2="294" stroke="#222230" stroke-width="1.5" />
+
+  <g fill="none" stroke="#E8E8F0" stroke-width="9.5" stroke-linecap="butt" stroke-linejoin="round">
+    <g transform="translate(68, 314) scale(0.54)"><path d="M 4,86 L 28,18 H 40 L 64,86 M 13,62 H 55" /></g>
+    <g transform="translate(188, 314) scale(0.54)"><path d="M 0,86 V 18 H 46 Q 62,18 62,34.5 Q 62,51 46,51 H 0 M 46,51 H 48 Q 66,51 66,68.5 Q 66,86 48,86 H 0" /></g>
+    <g transform="translate(308, 314) scale(0.54)"><path d="M 68,18 H 18 Q 0,18 0,36 V 68 Q 0,86 18,86 H 68" /></g>
+    <g transform="translate(428, 314) scale(0.54)"><path d="M 0,18 H 48 Q 68,18 68,38 V 66 Q 68,86 48,86 H 0 Z" /></g>
+    <g transform="translate(548, 314) scale(0.54)"><path d="M 60,18 H 0 V 86 H 60 M 0,52 H 50" /></g>
+    <g transform="translate(668, 314) scale(0.54)"><path d="M 58,18 H 0 V 86 M 0,52 H 48" /></g>
+    <g transform="translate(788, 314) scale(0.54)"><path d="M 68,18 H 18 Q 0,18 0,36 V 68 Q 0,86 18,86 H 52 Q 70,86 70,68 V 52 H 38" /></g>
+
+    <g transform="translate(68, 392) scale(0.54)"><path d="M 0,18 V 86 M 64,18 V 86 M 0,52 H 64" /></g>
+    <g transform="translate(202, 392) scale(0.54)"><path d="M 6,18 V 86" /></g>
+    <g transform="translate(308, 392) scale(0.54)"><path d="M 56,18 V 68 Q 56,86 38,86 H 16 Q 0,86 0,70" /></g>
+    <g transform="translate(428, 392) scale(0.54)"><path d="M 0,18 V 86 M 62,18 L 14,52 L 64,86 M 0,52 H 14" /></g>
+    <g transform="translate(548, 392) scale(0.54)"><path d="M 0,18 V 86 H 56" /></g>
+    <g transform="translate(664, 392) scale(0.54)"><path d="M 0,86 V 18 H 10 L 38,68 L 66,18 H 76 V 86" /></g>
+    <g transform="translate(788, 392) scale(0.54)"><path d="M 0,86 V 18 H 8 L 58,86 H 66 V 18" /></g>
+
+    <g transform="translate(68, 470) scale(0.54)"><path d="M 18,18 H 52 Q 70,18 70,36 V 68 Q 70,86 52,86 H 18 Q 0,86 0,68 V 36 Q 0,18 18,18 Z" /></g>
+    <g transform="translate(188, 470) scale(0.54)"><path d="M 0,86 V 18 H 46 Q 64,18 64,36 Q 64,54 46,54 H 0" /></g>
+    <g transform="translate(308, 470) scale(0.54)"><path d="M 18,18 H 52 Q 70,18 70,36 V 68 Q 70,86 52,86 H 18 Q 0,86 0,68 V 36 Q 0,18 18,18 Z M 46,66 L 72,92" /></g>
+    <g transform="translate(428, 470) scale(0.54)"><path d="M 0,86 V 18 H 46 Q 64,18 64,35 Q 64,52 46,52 H 0 M 42,52 H 48 Q 64,52 64,68 V 86" /></g>
+    <g transform="translate(548, 470) scale(0.54)"><path d="M 64,18 H 18 Q 0,18 0,35 Q 0,52 18,52 H 48 Q 66,52 66,69 Q 66,86 48,86 H 2" /></g>
+    <g transform="translate(668, 470) scale(0.54)"><path d="M 0,18 H 64 M 32,18 V 86" /></g>
+    <g transform="translate(788, 470) scale(0.54)"><path d="M 0,18 V 68 Q 0,86 18,86 H 48 Q 66,86 66,68 V 18" /></g>
+
+    <g transform="translate(68, 548) scale(0.54)"><path d="M 2,18 L 29,86 H 39 L 66,18" /></g>
+    <g transform="translate(182, 548) scale(0.54)"><path d="M 2,18 L 20,86 H 28 L 43,34 L 58,86 H 66 L 84,18" /></g>
+    <g transform="translate(308, 548) scale(0.54)"><path d="M 4,18 L 60,86 M 60,18 L 4,86" /></g>
+    <g transform="translate(428, 548) scale(0.54)"><path d="M 2,18 L 33,54 L 64,18 M 33,54 V 86" /></g>
+    <g transform="translate(548, 548) scale(0.54)"><path d="M 2,18 H 62 L 2,86 H 62" /></g>
+  </g>
+
+  <line x1="60" y1="628" x2="860" y2="628" stroke="#222230" stroke-width="1.5" />
+
+  <g fill="none" stroke="#E8E8F0" stroke-width="9.5" stroke-linecap="butt" stroke-linejoin="round">
+    <g transform="translate(68, 646) scale(0.54)"><path d="M 8,38 H 41 Q 56,38 56,53 V 86 H 15 Q 0,86 0,74 Q 0,62 15,62 H 56" /></g>
+    <g transform="translate(188, 646) scale(0.54)"><path d="M 0,18 V 71 Q 0,86 15,86 H 43 Q 58,86 58,71 V 53 Q 58,38 43,38 H 0" /></g>
+    <g transform="translate(308, 646) scale(0.54)"><path d="M 54,38 H 15 Q 0,38 0,53 V 71 Q 0,86 15,86 H 54" /></g>
+    <g transform="translate(428, 646) scale(0.54)"><path stroke="#635BFF" d="M 58,18 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 H 58" /></g>
+    <g transform="translate(548, 646) scale(0.54)"><path d="M 54,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 H 41 Q 56,38 56,53 V 62 H 0" /></g>
+    <g transform="translate(674, 646) scale(0.54)"><path d="M 40,18 H 24 Q 10,18 10,32 V 86 M 0,38 H 36" /></g>
+    <g transform="translate(788, 646) scale(0.54)"><path d="M 58,38 H 15 Q 0,38 0,53 V 71 Q 0,86 15,86 H 58 M 58,38 V 89 Q 58,104 43,104 H 8" /></g>
+
+    <g transform="translate(68, 730) scale(0.54)"><path d="M 0,18 V 86 M 0,38 H 41 Q 56,38 56,53 V 86" /></g>
+    <g transform="translate(202, 730) scale(0.54)"><path d="M 6,38 V 86 M 6,18 V 27" /></g>
+    <g transform="translate(316, 730) scale(0.54)"><path d="M 28,38 V 89 Q 28,104 13,104 H 0 M 28,18 V 27" /></g>
+    <g transform="translate(428, 730) scale(0.54)"><path d="M 0,18 V 86 M 52,38 L 12,62 L 54,86 M 0,62 H 12" /></g>
+    <g transform="translate(558, 730) scale(0.54)"><path d="M 4,18 V 73 Q 4,86 17,86 H 24" /></g>
+    <g transform="translate(660, 730) scale(0.54)"><path d="M 0,86 V 38 H 71 Q 86,38 86,53 V 86 M 43,38 V 86" /></g>
+    <g transform="translate(788, 730) scale(0.54)"><path d="M 0,86 V 38 H 41 Q 56,38 56,53 V 86" /></g>
+
+    <g transform="translate(68, 814) scale(0.54)"><path d="M 15,38 H 43 Q 58,38 58,53 V 71 Q 58,86 43,86 H 15 Q 0,86 0,71 V 53 Q 0,38 15,38 Z" /></g>
+    <g transform="translate(188, 814) scale(0.54)"><path d="M 0,104 V 38 H 43 Q 58,38 58,53 V 71 Q 58,86 43,86 H 0" /></g>
+    <g transform="translate(308, 814) scale(0.54)"><path d="M 58,104 V 38 H 15 Q 0,38 0,53 V 71 Q 0,86 15,86 H 58" /></g>
+    <g transform="translate(432, 814) scale(0.54)"><path d="M 0,86 V 53 Q 0,38 15,38 H 42" /></g>
+    <g transform="translate(548, 814) scale(0.54)"><path d="M 52,38 H 14 Q 0,38 0,50 Q 0,62 14,62 H 40 Q 54,62 54,74 Q 54,86 40,86 H 2" /></g>
+    <g transform="translate(674, 814) scale(0.54)"><path d="M 12,18 V 73 Q 12,86 25,86 H 40 M 0,38 H 38" /></g>
+    <g transform="translate(788, 814) scale(0.54)"><path d="M 0,38 V 71 Q 0,86 15,86 H 56 V 38" /></g>
+
+    <g transform="translate(68, 898) scale(0.54)"><path d="M 2,38 L 24,86 H 32 L 54,38" /></g>
+    <g transform="translate(182, 898) scale(0.54)"><path d="M 2,38 L 18,86 H 24 L 39,42 L 54,86 H 60 L 76,38" /></g>
+    <g transform="translate(308, 898) scale(0.54)"><path d="M 2,38 L 50,86 M 50,38 L 2,86" /></g>
+    <g transform="translate(428, 898) scale(0.54)"><path d="M 0,38 V 71 Q 0,86 15,86 H 56 M 56,38 V 89 Q 56,104 41,104 H 8" /></g>
+    <g transform="translate(548, 898) scale(0.54)"><path d="M 2,38 H 50 L 2,86 H 50" /></g>
+  </g>
+</svg>

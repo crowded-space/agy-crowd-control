@@ -140,8 +140,11 @@ export interface ToolCallEvent {
   summary?: string;
 }
 
+export type ExecutionMode = "scout-fork" | "direct-cold";
+
 export type SessionLifecycleStatus =
   | "PENDING"
+  | "SKIPPED"
   | "WARMING"
   | "FORKED"
   | "RUNNING"
@@ -192,8 +195,27 @@ export type RunLifecycleStatus =
   | "FAILED"
   | "CANCELLED";
 
+export interface QuotaBucket {
+  id: string;
+  remainingPct: number;
+  resetAt?: string;
+  description?: string;
+}
+
+export interface QuotaSnapshot {
+  capturedAt: string;
+  fiveHour: QuotaBucket | null;
+  weekly: QuotaBucket | null;
+}
+
+export interface RunQuotaTelemetry {
+  before?: QuotaSnapshot;
+  after?: QuotaSnapshot;
+}
+
 export interface MurderRunState {
   runId: string;
+  executionMode: ExecutionMode;
   workspaceDir: string;
   profile: string;
   resolvedModelId?: string;
@@ -209,6 +231,7 @@ export interface MurderRunState {
   hygieneChecks: HygieneCheckResult[];
   scout: SessionState;
   crows: SessionState[];
+  quota?: RunQuotaTelemetry;
   runDir: string;
   dashboardPath: string;
   acpLogPath: string;

@@ -8,3 +8,4 @@ bun.lockb
 .env.local
 coverage/
 benchmarks/results/*.local.json
+benchmarks/results/*.ndjson

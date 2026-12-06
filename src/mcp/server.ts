@@ -11,6 +11,7 @@ import {
 import { z } from "zod";
 import { runDoctor } from "../core/env.js";
 import { MurderOrchestrator } from "../core/orchestrator.js";
+import { LiveQuotaCache } from "../core/quota.js";
 import {
   DEFAULT_MURDER_PROFILE,
   type CrowContract,
@@ -29,11 +30,8 @@ const PANE_META = {
   },
 };
 
-const AUX_UPDATE_META = {
+const INLINE_UI_META = {
   ui: { resourceUri: MONITOR_URI },
-  "com.google.antigravity/ui": {
-    entrypoints: [{ type: "aux_pane", title: "Murder Monitor" }],
-  },
 };
 
 const APP_ONLY_META = {
@@ -71,6 +69,7 @@ function readMonitorHtml(): string {
 function summarizeRunForMaster(run: MurderRunState): string {
   const lines: string[] = [
     `RUN_ID: ${run.runId}`,
+    `EXECUTION_MODE: ${run.executionMode ?? "scout-fork"}`,
     `STATUS: ${run.status}`,
     `PROFILE: ${run.profile} (resolved: ${run.resolvedModelId ?? "default"} / ${run.resolvedThinkingLevel ?? "default"})`,
     `SCOUT: ${run.scout.status} | input=${run.scout.telemetry.totalInputTokens} cache_read=${run.scout.telemetry.totalCacheReadTokens} duration=${run.scout.durationMs ?? 0}ms`,
@@ -135,6 +134,7 @@ export function createCrowdControlMcpServer(options?: {
 }): { server: McpServer; orchestrator: MurderOrchestrator } {
   const isChild = options?.isChildProcess ?? process.env.CROWD_CONTROL_CHILD === "1";
   const orchestrator = new MurderOrchestrator(options?.dataDir);
+  const quotaCache = new LiveQuotaCache({ agyCommand: options?.agyCommand });
 
   const server = new McpServer(
     {
@@ -222,13 +222,18 @@ export function createCrowdControlMcpServer(options?: {
     {
       title: "Murder Monitor",
       description:
-        "Open or refresh the interactive Crowd-Control Murder Monitor side panel to peek at Scout warmup, parallel Crows, live tool calls, and Turn-1 KV cache hits.",
+        "Auto-open or refresh the interactive Crowd-Control Murder Monitor side panel (`aux_pane`) showing live Google AI Plan 5h/Weekly limits, Scout warmup, parallel Crows, live tool calls, and KV cache hits. Call immediately with `{}` when `/crowd-control` or `/crowd-control-direct` is triggered, and call again with `{ runId }` after launching a run to focus the open pane.",
       inputSchema: {
         runId: z.string().optional().describe("Optional run ID to focus; defaults to latest run."),
       },
       _meta: PANE_META,
     },
     async ({ runId }) => {
+      // Pre-warm live Google AI Plan quota in the background so the auto-opened
+      // Murder Monitor side panel displays 5h/Weekly limits as fast as possible.
+      if (!options?.agyArgs && !quotaCache.peek()) {
+        void quotaCache.get(false);
+      }
       const run = runId
         ? orchestrator.getRunState(runId)
         : orchestrator.getLatestRunState();
@@ -246,6 +251,7 @@ export function createCrowdControlMcpServer(options?: {
         structuredContent: {
           run: run ? compactRunForStructuredContent(run) : null,
           runs,
+          quota: quotaCache.peek(),
         },
       };
     },
@@ -282,7 +288,7 @@ export function createCrowdControlMcpServer(options?: {
         agent: z.string().optional().describe("Optional custom agent name (`--agent`)."),
         scoutTimeoutMs: z.number().int().positive().optional().describe("Scout warmup timeout in ms (default 180000)."),
       },
-      _meta: AUX_UPDATE_META,
+      _meta: INLINE_UI_META,
     },
     async (args) => {
       const run = await orchestrator.startScout(
@@ -383,7 +389,7 @@ export function createCrowdControlMcpServer(options?: {
           .default(false)
           .describe("Override disjoint file ownership check (keep false unless isolated)."),
       },
-      _meta: AUX_UPDATE_META,
+      _meta: INLINE_UI_META,
     },
     async ({ runId, crows, wait, maxWaitMs, allowFileOverlap }) => {
       await orchestrator.forkMurder(runId, crows as CrowContract[], {
@@ -414,6 +420,81 @@ export function createCrowdControlMcpServer(options?: {
     },
   );
 
+  // 4b. Direct Cold Murder (Original Concept: Plan -> Direct Parallel Cold Crows, NO Scout / NO session/fork)
+  registerAppTool(
+    server,
+    "crowd_control_dispatch_cold",
+    {
+      title: "Dispatch Direct Cold Murder (No Scout/Fork)",
+      description:
+        "Original Concept Master-Worker distribution: skips Scout and `session/fork`, opening N independent cold `session/new` Crows directly in parallel on the chosen profile (`Hydrogen;High`, `Hydrogen;Medium`, `Hydrogen;xHigh`, or `Hydrogen;low`).",
+      inputSchema: {
+        workspaceDir: z.string().describe("Absolute path to the target project workspace."),
+        profile: z
+          .string()
+          .default(DEFAULT_MURDER_PROFILE)
+          .describe("User-selected Crow profile (e.g. `Hydrogen;High`, `Hydrogen;Medium`, `Hydrogen;xHigh`, or `Hydrogen;low`)."),
+        rawModelId: z.string().optional(),
+        rawThinkingLevel: z.string().optional(),
+        planPath: z.string().optional().describe("Optional path to Master's plan.md."),
+        planText: z.string().optional().describe("Optional inline plan excerpt."),
+        sharedFiles: z
+          .array(z.string())
+          .optional()
+          .describe("Shared reference files each cold Crow should inspect as needed."),
+        crows: z.array(crowContractSchema).min(1).describe("Parallel Crow delegation contracts."),
+        wait: z.boolean().default(true),
+        maxWaitMs: z.number().int().positive().default(180_000),
+        closeWhenDone: z.boolean().default(true),
+        allowFileOverlap: z.boolean().default(false),
+        sandbox: z.boolean().optional(),
+        dangerouslySkipPermissions: z.boolean().optional(),
+        agent: z.string().optional(),
+      },
+      _meta: INLINE_UI_META,
+    },
+    async (args) => {
+      const { done, state: run } = await orchestrator.dispatchColdMurder(
+        {
+          workspaceDir: args.workspaceDir,
+          contracts: args.crows as CrowContract[],
+          profileSpec: {
+            profile: args.profile || DEFAULT_MURDER_PROFILE,
+            rawModelId: args.rawModelId,
+            rawThinkingLevel: args.rawThinkingLevel,
+          },
+          planPath: args.planPath,
+          planText: args.planText,
+          sharedFiles: args.sharedFiles,
+          wait: args.wait,
+          maxWaitMs: args.maxWaitMs,
+          closeWhenDone: args.closeWhenDone,
+        },
+        {
+          agyCommand: options?.agyCommand,
+          agyArgs: options?.agyArgs,
+          allowFileOverlap: args.allowFileOverlap,
+          sandbox: args.sandbox,
+          dangerouslySkipPermissions: args.dangerouslySkipPermissions,
+          agent: args.agent,
+        },
+      );
+
+      const suffix = done
+        ? "\nAll direct cold Crows reached terminal state. Inspect reports above and verify before integrating."
+        : `\nDirect cold Murder is running live. Watch progress in Murder Monitor or call \`crowd_control_wait_murder\` with runId="${run.runId}".`;
+
+      return {
+        content: [{ type: "text", text: `${summarizeRunForMaster(run)}${suffix}` }],
+        structuredContent: {
+          done,
+          run: compactRunForStructuredContent(run),
+          runs: orchestrator.listRuns(20),
+        },
+      };
+    },
+  );
+
   // 5. Wait for Murder completion
   registerAppTool(
     server,
@@ -430,7 +511,7 @@ export function createCrowdControlMcpServer(options?: {
           .default(false)
           .describe("Close the underlying ACP process once all Crows finish (keep false if you still plan to fork a Verifier Crow from the same Scout)."),
       },
-      _meta: AUX_UPDATE_META,
+      _meta: INLINE_UI_META,
     },
     async ({ runId, maxWaitMs, closeWhenDone }) => {
       const { done, state: run } = await orchestrator.waitMurder(runId, maxWaitMs);
@@ -587,6 +668,26 @@ export function createCrowdControlMcpServer(options?: {
       return {
         content: [{ type: "text", text: JSON.stringify({ run }) }],
         structuredContent: { run },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "crowd_control_app_get_quota",
+    {
+      title: "Get Antigravity Plan Quota (App)",
+      description: "App-only live 5-hour and weekly Google AI Plan quota fetcher via agy /usage.",
+      inputSchema: {
+        force: z.boolean().optional().default(false),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ force }) => {
+      const quota = options?.agyArgs ? null : await quotaCache.get(force);
+      return {
+        content: [{ type: "text", text: JSON.stringify({ quota }) }],
+        structuredContent: { quota },
       };
     },
   );

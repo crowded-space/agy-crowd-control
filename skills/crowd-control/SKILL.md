@@ -48,12 +48,14 @@ Master **must not**:
 - silently fall back to cold `invoke_subagent` when `agy acp` is missing or broken (always trigger the **Exception Gate** in Section 7).
 
 ### 2.2 Mandatory Initial Profile Confirmation
-**At every initial Crowd-Control trigger**, call `ask_question` before starting the Scout so the user explicitly chooses the Murder profile:
-1. **`Hydrogen;High` (Recommended — Default):** Balanced reasoning & quota for Scout + Murder.
-2. **`Hydrogen;Medium` (Low Profile):** Faster, lighter-quota profile for straightforward parallel edits.
-3. **`Hydrogen;xHigh` (Extra):** Maximum Hydrogen reasoning budget for tricky multi-file logic.
+- **Interactive chats (no profile stated in the prompt):** Call `ask_question` before starting the Scout so the user explicitly chooses the Murder profile:
+  1. **`Hydrogen;High` (Recommended — Default):** Balanced reasoning & quota for Scout + Murder.
+  2. **`Hydrogen;Medium` (Low Profile):** Faster, lighter-quota profile for straightforward parallel edits.
+  3. **`Hydrogen;xHigh` (Extra):** Maximum Hydrogen reasoning budget for tricky multi-file logic.
+  *(The UI automatically adds an "Other" option for a custom exact model/thinking string.)*
+- **Single-shot / benchmark prompts with an explicit profile (e.g., `Profile: Hydrogen;low`):** Honor the user's exact profile string unmodified and proceed immediately without blocking on `ask_question`.
 
-*(The UI automatically adds an "Other" option if the user wants a custom exact model/thinking string. Always pass the user's exact selection unmodified into `profile`.)*
+*(Always pass the user's exact chosen profile string unmodified into `crowd_control_scout`.)*
 
 ### 2.3 The 4 Laws of Fork Hygiene
 Every run must obey all four laws (full mechanics in [references/fork-hygiene.md](./references/fork-hygiene.md)):
@@ -66,9 +68,10 @@ Every run must obey all four laws (full mechanics in [references/fork-hygiene.md
 
 ## 3. Antigravity 2.0 Execution Lifecycle
 
-### Phase A — Preflight & Understand
-1. Run `crowd_control_doctor` (MCP tool; or `node <plugin>/dist/orchestrate.mjs doctor` in Path A CLI mode) to verify `agy` (`v1.5.23+`) and ACP availability.
-   - If `agy` is missing or outdated, stop immediately and trigger the **Exception Gate** (Section 7) with the exact install command (`irm https://antigravity.google/cli/install.ps1 | iex` on Windows; `curl -fsSL https://antigravity.google/cli/install.sh | bash` on macOS/Linux) and `agy acp --login`.
+### Phase A — Preflight, Auto-Open Monitor & Understand
+1. On your **very first turn**, call **`crowd_control_monitor({})`** and **`crowd_control_doctor`** in parallel (or `node <plugin>/dist/orchestrate.mjs doctor` in Path A CLI mode):
+   - Calling `crowd_control_monitor({})` immediately auto-opens the **Murder Monitor** side panel (`aux_pane`) in Antigravity 2.0 with live Google AI Plan 5h/Weekly limits and armed auto-discovery polling so the user sees the run stream live from the moment Scout starts.
+   - `crowd_control_doctor` verifies `agy` (`v1.5.23+`) and ACP availability. If `agy` is missing or outdated, stop immediately and trigger the **Exception Gate** (Section 7) with the exact install command (`irm https://antigravity.google/cli/install.ps1 | iex` on Windows; `curl -fsSL https://antigravity.google/cli/install.sh | bash` on macOS/Linux) and `agy acp --login`.
 2. Call `ask_question` to confirm the **Murder Profile** (`Hydrogen;High`, `Hydrogen;Medium`, or `Hydrogen;xHigh`) and any ambiguous scope/verification choices.
 3. Extract hard constraints, non-goals, and the final binary acceptance test.
 
@@ -88,7 +91,7 @@ Every run must obey all four laws (full mechanics in [references/fork-hygiene.md
    - `profile` (exact user-selected string, e.g. `"Hydrogen;High"`),
    - `scopeSummary` and `targetFiles` (every shared file the Murder needs warm in KV cache — ideally 30k–60k+ tokens when doing multi-file work, always > 4,096 tokens for implicit caching to engage),
    - `planPath` or static `planText`.
-2. In **Antigravity 2.0 App**, calling `crowd_control_scout` automatically opens/updates the **Murder Monitor** side panel (`aux_pane`), letting the user peek at the Scout live without touching Master's context.
+2. While `crowd_control_scout` runs, the auto-opened **Murder Monitor** side panel (`aux_pane`) automatically detects and attaches to the live `SCOUTING` run via background polling. Call `crowd_control_monitor({ runId })` right after Scout returns (or after launching `crowd_control_fork_murder` with `wait: false`) to ensure the open side panel stays focused on the active run.
 3. Confirm `SCOUT: COMPLETED` before forking.
 
 ### Phase D — Immediate Fork & Parallel Murder (`crowd_control_fork_murder`)

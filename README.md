@@ -1,8 +1,21 @@
+<p align="center">
+  <img src="./assets/banner-horizontal.svg" alt="Crowd Control — Master. Scout. Fork. Murder." width="100%" />
+</p>
+
+<p align="center">
+  <img src="./assets/banner-horizontal.svg" alt="Crow`d`-Control — Master · Scout · Fork · Murder" width="100%" />
+</p>
+
 # Crow`d`-Control (`agy-crowd-control`)
 
 > **Keep your Murder of Crows from murdering your weekly quota.**
 
 **Crow`d`-Control** is an installable **Antigravity 2.0 plugin, MCP App, and CLI adapter** from [`crowded-space`](https://github.com/crowded-space) that replaces inline model-switching with **zero-copy KV-cache forking** over `agy acp`.
+
+[![Antigravity Plugin](https://img.shields.io/badge/Antigravity-2.0_Plugin_%2B_MCP_App-635BFF?style=flat-square)](./plugin.json)
+[![agy CLI](https://img.shields.io/badge/agy_CLI-v1.5.23%2B-000000?style=flat-square)](https://antigravity.google)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](./LICENSE)
+[![Benchmarks](https://img.shields.io/badge/N%3D3_Benchmarks-450%2F450_Hidden_Assertions-635BFF?style=flat-square)](./benchmarks/results/N3-SUMMARY.md)
 
 ---
 
@@ -114,9 +127,20 @@ The full `Master → Scout → Fork → Murder` pipeline runs end-to-end against
 
 Because `session/fork` allocates a new `cascade_id` / `sessionId` (breaking per-session KV shard affinity and shifting Layer-3 session metadata), parallel forked Crows—and Antigravity's own `/swarm` forks—currently re-prefill identical parent history on Turn 1. Fixing this upstream would cut redundant prefill compute and input-token quota by **~71% at 3 parallel forks** and **~84% at 8 parallel forks**—a win-win for both Google's serving fleet and Antigravity users.
 
-* **Reproduce in 1 command:** `bun run probe:fork-cache`
-* **Upstream engineering proposal (with full data & win-win math):** [**`docs/UPSTREAM_PROPOSAL.md`**](./docs/UPSTREAM_PROPOSAL.md)
-* **Full methodology & benchmark protocol:** [**`RESEARCH.md`**](./RESEARCH.md)
+* **Reproduce 5-turn fork probe in 1 command:** `bun run probe:fork-cache`
+* **Reproduce N = 3 inline Orchestrator Hard-Cliff probe (`single-neon` vs `orchestrator-neon`):** `bun run probe:pingpong --suite ledger|gate|stream` (see [**`benchmarks/results/PINGPONG-N3-SUMMARY.md`**](./benchmarks/results/PINGPONG-N3-SUMMARY.md) — **4 Hard `0%` Cliffs across 3/3 suites vs 0 on Single-Model Neon; Orchestrator `+29.4%` slower, `+87.6%` more uncached input, `+22.7%` higher exact split API cost**)
+* **Reproduce full N = 3 multi-domain 3-Arm benchmark (`inline` vs `poc` vs `oc` across `ledger`, `gate`, `stream`):** `bun run benchmark:3arm --suite ledger|gate|stream` (see [**`benchmarks/RUBRIC.md`**](./benchmarks/RUBRIC.md) & [**`benchmarks/results/N3-SUMMARY.md`**](./benchmarks/results/N3-SUMMARY.md) — **270/270 hidden assertions, 1.64× mean speedup, 2.53× leaner Master, 2.02× fewer Crow tool calls, `$0.6376/run` PoC today → `$0.5526/run` Arm 2\* vs `$0.6478` OC / `$0.6718` exact-split Orchestrator**)
+* **Upstream engineering proposal (with full N = 3 live 3-Arm data & win-win math):** [**`docs/UPSTREAM_PROPOSAL.md`**](./docs/UPSTREAM_PROPOSAL.md)
+* **Full methodology, live results & benchmark protocol:** [**`RESEARCH.md`**](./RESEARCH.md)
+
+---
+
+## Included Skills
+
+| Slash Command | Architecture | Use Case |
+| :--- | :--- | :--- |
+| **`/crowd-control`** | `Master → Scout → session/fork → Parallel Murder` | PoC KV-cache-broadcast orchestration over `agy acp` |
+| **`/crowd-control-direct`** | `Master → Plan → Direct Cold Distribution` (no Scout/Fork) | Original Concept `master-workflow` baseline for Antigravity 2.0 & benchmarking |
 
 ---
 
@@ -125,6 +149,7 @@ Because `session/fork` allocates a new `cascade_id` / `sessionId` (breaking per-
 ```bash
 bun run typecheck        # Strict TypeScript check
 bun run build            # Bundles dist/monitor.html, dist/mcp-server.mjs, dist/orchestrate.mjs
-bun test                 # Runs ACP fork-hygiene, MCP bridge, recursion-guard, and plugin tests
+bun test                 # Runs ACP fork-hygiene, MCP bridge, direct-cold, grader, and plugin tests
 bun run probe:fork-cache # Reproduces the 5-turn live agy acp session/fork cache probe
+bun run benchmark:3arm   # Runs the full 3-Arm empirical benchmark on benchmarks/fixture-repo
 ```
