@@ -23,6 +23,8 @@ interface MonitorState {
   selectedSessionId: string | null;
   transcriptText: string;
   transcriptLoading: boolean;
+  peekExpanded: boolean;
+  confirmingCancelKey: string | null;
   lastError: string | null;
   toast: ToastNotice | null;
   canUpdateContext: boolean;
@@ -40,6 +42,8 @@ const state: MonitorState = {
   selectedSessionId: null,
   transcriptText: "",
   transcriptLoading: false,
+  peekExpanded: false,
+  confirmingCancelKey: null,
   lastError: null,
   toast: null,
   canUpdateContext: false,
@@ -48,14 +52,28 @@ const state: MonitorState = {
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let idlePollTimer: ReturnType<typeof setInterval> | null = null;
+let quotaPollTimer: ReturnType<typeof setInterval> | null = null;
+let quotaPollIntervalMs = 0;
 let countdownTimer: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let confirmCancelTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightPoll = false;
 let inFlightQuota = false;
-let lastRenderFingerprint = "";
+let lastMainFingerprint = "";
+let lastRunsOptionFingerprint = "";
 let lastWasActive = false;
+let focusListenersBound = false;
+let shellMounted = false;
+let selectDropdownOpen = false;
+let pendingScrollToPeek = false;
 let userPinnedRunId: string | null = null;
 const knownRunIds = new Set<string>();
+const expandedFileCards = new Set<string>();
+
+const QUOTA_ACTIVE_POLL_MS = 30_000;
+const QUOTA_IDLE_POLL_MS = 60_000;
+const QUOTA_FOCUS_STALE_MS = 25_000;
+const CANCEL_CONFIRM_MS = 4_000;
 
 const app = new App({ name: "Crowd-Control Murder Monitor", version: "0.1.0" }, {});
 
@@ -67,6 +85,10 @@ function isActiveStatus(status?: MurderRunState["status"]): boolean {
     status === "FORKING" ||
     status === "MURDER_RUNNING"
   );
+}
+
+function isLiveActiveRun(run: Pick<MurderRunState, "status" | "isLive"> | null | undefined): boolean {
+  return Boolean(run && isActiveStatus(run.status) && run.isLive !== false);
 }
 
 function escapeHtml(raw: string): string {
@@ -126,14 +148,60 @@ function formatRunOptionLabel(r: RunSummaryItem): string {
 }
 
 function formatDuration(ms?: number): string {
-  if (ms === undefined) return "—";
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
+  if (ms === undefined || !Number.isFinite(ms)) return "—";
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec >= 60) {
+    const mins = Math.floor(totalSec / 60);
+    const secs = String(Math.floor(totalSec % 60)).padStart(2, "0");
+    return `${mins}m${secs}s`;
+  }
+  return `${totalSec.toFixed(1)}s`;
+}
+
+function getLiveElapsedMs(session: SessionState, runIsLive: boolean): number | undefined {
+  if (session.durationMs !== undefined) return session.durationMs;
+  const activeSession =
+    session.status === "RUNNING" || session.status === "WARMING" || session.status === "FORKED";
+  if (activeSession && runIsLive && session.startedAt) {
+    const startMs = Date.parse(session.startedAt);
+    if (Number.isFinite(startMs)) {
+      return Math.max(0, Date.now() - startMs);
+    }
+  }
+  return undefined;
 }
 
 function formatNum(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
+}
+
+function formatChipPath(workspaceDir: string, rawFilePath: string): string {
+  const normFile = rawFilePath.replace(/^\/([a-zA-Z]:[\\/])/, "$1").replace(/\\/g, "/");
+  const normWs = workspaceDir
+    .replace(/^\/([a-zA-Z]:[\\/])/, "$1")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "");
+
+  let rel = normFile;
+  if (normWs) {
+    const lowerFile = normFile.toLowerCase();
+    const lowerWs = `${normWs.toLowerCase()}/`;
+    if (lowerFile.startsWith(lowerWs)) {
+      rel = normFile.slice(normWs.length + 1);
+    }
+  }
+  rel = rel.replace(/^\.\//, "");
+
+  if (rel.length <= 36) return rel;
+  const parts = rel.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    if (tail.length <= 34) return `…/${tail}`;
+  }
+  return `…/${parts[parts.length - 1] ?? rel.slice(-30)}`;
 }
 
 /** Gemini 4 Standard Paid API cost simulation for Murder (Scout + Crows) */
@@ -204,7 +272,7 @@ function computeRunQuotaDelta(
 ): { fiveHourUsedPct: number | null; weeklyUsedPct: number | null } {
   const before = run?.quota?.before;
   if (!before) return { fiveHourUsedPct: null, weeklyUsedPct: null };
-  const after = run?.quota?.after ?? (run && isActiveStatus(run.status) ? liveQuota : null);
+  const after = run?.quota?.after ?? (run && isLiveActiveRun(run) ? liveQuota : null);
   if (!after) return { fiveHourUsedPct: null, weeklyUsedPct: null };
 
   const diff = (a?: { remainingPct: number } | null, b?: { remainingPct: number } | null) => {
@@ -233,9 +301,60 @@ function showToast(message: string, tone: ToastNotice["tone"] = "ok"): void {
   toastTimer = setTimeout(() => {
     state.toast = null;
     toastTimer = null;
-    render(true);
+    renderToastSlot();
   }, 3500);
+  renderToastSlot();
+}
+
+function clearCancelConfirm(rerender = false): void {
+  if (confirmCancelTimer) {
+    clearTimeout(confirmCancelTimer);
+    confirmCancelTimer = null;
+  }
+  if (state.confirmingCancelKey !== null) {
+    state.confirmingCancelKey = null;
+    if (rerender) render(true);
+  }
+}
+
+function requestCancelWithConfirm(key: string, runId: string, taskId?: string): void {
+  if (state.confirmingCancelKey === key) {
+    clearCancelConfirm(false);
+    void cancelCrowAction(runId, taskId);
+    return;
+  }
+  clearCancelConfirm(false);
+  state.confirmingCancelKey = key;
+  confirmCancelTimer = setTimeout(() => {
+    state.confirmingCancelKey = null;
+    confirmCancelTimer = null;
+    render(true);
+  }, CANCEL_CONFIRM_MS);
   render(true);
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to textarea fallback
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
@@ -265,10 +384,10 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
   }
 }
 
-async function refreshQuota(force = false): Promise<void> {
+async function refreshQuota(force = false, silent = false): Promise<void> {
   if (inFlightQuota) return;
   inFlightQuota = true;
-  if (!state.quota || force) {
+  if (!silent && (!state.quota || force)) {
     state.quotaLoading = true;
     render(true);
   }
@@ -282,7 +401,16 @@ async function refreshQuota(force = false): Promise<void> {
   } finally {
     inFlightQuota = false;
     state.quotaLoading = false;
-    render(true);
+    render(!silent);
+  }
+}
+
+function maybeRefreshStaleQuotaOnFocus(): void {
+  if (!state.connected || document.hidden) return;
+  const capturedMs = state.quota?.capturedAt ? Date.parse(state.quota.capturedAt) : 0;
+  const ageMs = Number.isFinite(capturedMs) && capturedMs > 0 ? Date.now() - capturedMs : Infinity;
+  if (ageMs >= QUOTA_FOCUS_STALE_MS) {
+    void refreshQuota(true, true);
   }
 }
 
@@ -291,7 +419,7 @@ async function refreshRunsAndActive(preferredRunId?: string, manual = false): Pr
   inFlightPoll = true;
   if (manual) {
     state.refreshing = true;
-    render(true);
+    renderHeaderControls();
   }
   try {
     const listRes = await callAppTool<{ runs: RunSummaryItem[] }>("crowd_control_app_list_runs", {
@@ -300,7 +428,7 @@ async function refreshRunsAndActive(preferredRunId?: string, manual = false): Pr
     let freshActiveRunId: string | undefined;
     if (listRes?.runs) {
       const freshActive = listRes.runs.find(
-        (r) => isActiveStatus(r.status) && (!state.activeRun || !knownRunIds.has(r.runId)),
+        (r) => isLiveActiveRun(r) && (!state.activeRun || !knownRunIds.has(r.runId)),
       );
       if (freshActive) {
         freshActiveRunId = freshActive.runId;
@@ -313,7 +441,7 @@ async function refreshRunsAndActive(preferredRunId?: string, manual = false): Pr
     }
 
     const latestActiveId = !userPinnedRunId
-      ? state.runs.find((r) => isActiveStatus(r.status))?.runId
+      ? state.runs.find((r) => isLiveActiveRun(r))?.runId
       : undefined;
 
     const targetId =
@@ -342,9 +470,9 @@ async function refreshRunsAndActive(preferredRunId?: string, manual = false): Pr
   } finally {
     inFlightPoll = false;
     state.refreshing = false;
-    const nowActive = isActiveStatus(state.activeRun?.status);
+    const nowActive = isLiveActiveRun(state.activeRun);
     if (lastWasActive && !nowActive) {
-      void refreshQuota(true);
+      void refreshQuota(true, true);
     }
     lastWasActive = nowActive;
     syncTimers();
@@ -352,8 +480,16 @@ async function refreshRunsAndActive(preferredRunId?: string, manual = false): Pr
   }
 }
 
-async function loadTranscript(runId: string, sessionId: string, silent = false): Promise<void> {
+async function loadTranscript(
+  runId: string,
+  sessionId: string,
+  silent = false,
+  scrollIntoView = false,
+): Promise<void> {
   state.selectedSessionId = sessionId;
+  if (scrollIntoView) {
+    pendingScrollToPeek = true;
+  }
   if (!silent) {
     state.transcriptLoading = true;
     render(true);
@@ -391,12 +527,12 @@ async function openFileInAuxPane(workspaceDir: string, filePath: string): Promis
     } as unknown as Parameters<typeof app.request>[0];
     const res = await app.request(req, z.object({ isError: z.boolean().optional() }).passthrough());
     if (res?.isError) {
-      showToast(`File preview unavailable in this view (${filePath})`, "warn");
+      showToast(`File preview unavailable in this view (${formatChipPath(workspaceDir, filePath)})`, "warn");
     } else {
-      showToast(`Opened ${filePath}`, "ok");
+      showToast(`Opened ${formatChipPath(workspaceDir, filePath)}`, "ok");
     }
   } catch {
-    showToast(`Host does not support file preview (${filePath})`, "warn");
+    showToast(`Host does not support file preview (${formatChipPath(workspaceDir, filePath)})`, "warn");
   }
 }
 
@@ -412,6 +548,9 @@ async function attachCrowToPrompt(session: SessionState): Promise<void> {
           `Result: ${session.report.result}`,
           `Verification: ${session.report.verification}`,
           `Artifacts: ${session.report.artifacts.join(", ") || "NONE"}`,
+          ...(session.report.provenance.length > 0
+            ? [`Provenance: ${session.report.provenance.join(" | ")}`]
+            : []),
         ]
       : [`Last Activity: ${session.lastActivity ?? "N/A"}`]),
   ];
@@ -427,7 +566,7 @@ async function attachCrowToPrompt(session: SessionState): Promise<void> {
 }
 
 function syncTimers(): void {
-  const active = isActiveStatus(state.activeRun?.status);
+  const active = isLiveActiveRun(state.activeRun);
   if (active && !pollTimer) {
     pollTimer = setInterval(() => {
       void refreshRunsAndActive(state.activeRun?.runId);
@@ -448,10 +587,25 @@ function syncTimers(): void {
     idlePollTimer = null;
   }
 
-  const hasClock = Boolean(state.activeRun?.scoutCompletedAt) && active;
-  if (hasClock && !countdownTimer) {
-    countdownTimer = setInterval(() => renderHotBarOnly(), 1000);
-  } else if (!hasClock && countdownTimer) {
+  // Periodically refresh live 5h & Weekly Google AI Plan limits silently (zero console flicker)
+  const desiredQuotaMs = active ? QUOTA_ACTIVE_POLL_MS : QUOTA_IDLE_POLL_MS;
+  if (state.connected && (!quotaPollTimer || quotaPollIntervalMs !== desiredQuotaMs)) {
+    if (quotaPollTimer) clearInterval(quotaPollTimer);
+    quotaPollIntervalMs = desiredQuotaMs;
+    quotaPollTimer = setInterval(() => {
+      if (!document.hidden) {
+        void refreshQuota(true, true);
+      }
+    }, desiredQuotaMs);
+  } else if (!state.connected && quotaPollTimer) {
+    clearInterval(quotaPollTimer);
+    quotaPollTimer = null;
+    quotaPollIntervalMs = 0;
+  }
+
+  if (active && !countdownTimer) {
+    countdownTimer = setInterval(() => renderLiveClocksOnly(), 1000);
+  } else if (!active && countdownTimer) {
     clearInterval(countdownTimer);
     countdownTimer = null;
   }
@@ -465,7 +619,7 @@ function computeHotWindow(run: MurderRunState): {
   if (!run.scoutCompletedAt) {
     return { label: "Waiting for Scout warmup...", pct: 0, tone: "ok" };
   }
-  const endRef = isActiveStatus(run.status)
+  const endRef = isLiveActiveRun(run)
     ? Date.now()
     : Date.parse(run.updatedAt || new Date().toISOString());
   const elapsedSec = Math.max(0, Math.floor((endRef - Date.parse(run.scoutCompletedAt)) / 1000));
@@ -494,26 +648,37 @@ function computeHotWindow(run: MurderRunState): {
   };
 }
 
-function renderHotBarOnly(): void {
+function renderLiveClocksOnly(): void {
   const run = state.activeRun;
   if (!run) return;
   const labelEl = document.getElementById("cc-hot-label");
   const fillEl = document.getElementById("cc-hot-fill");
-  if (!labelEl || !fillEl) return;
-  const hw = computeHotWindow(run);
-  labelEl.textContent = hw.label;
-  fillEl.style.width = `${hw.pct}%`;
-  fillEl.className = `cc-progress-fill ${hw.tone}`;
+  if (labelEl && fillEl) {
+    const hw = computeHotWindow(run);
+    labelEl.textContent = hw.label;
+    fillEl.style.width = `${hw.pct}%`;
+    fillEl.className = `cc-progress-fill ${hw.tone}`;
+  }
+
+  const runLive = isLiveActiveRun(run);
+  const allSessions: SessionState[] = [run.scout, ...run.crows];
+  for (const s of allSessions) {
+    const el = document.querySelector<HTMLElement>(`[data-live-elapsed="${CSS.escape(s.id)}"]`);
+    if (el) {
+      el.textContent = `time: ${formatDuration(getLiveElapsedMs(s, runLive))}`;
+    }
+  }
 }
 
-function computeRenderFingerprint(): string {
+function computeMainFingerprint(): string {
   return JSON.stringify({
     connected: state.connected,
     bootError: state.bootError,
-    refreshing: state.refreshing,
     lastError: state.lastError,
-    toast: state.toast,
     selectedSessionId: state.selectedSessionId,
+    peekExpanded: state.peekExpanded,
+    confirmingCancelKey: state.confirmingCancelKey,
+    expandedFileCards: Array.from(expandedFileCards).sort(),
     quotaLoading: state.quotaLoading,
     quota: state.quota
       ? `${state.quota.capturedAt}:${state.quota.fiveHour?.remainingPct ?? "n"}:${state.quota.weekly?.remainingPct ?? "n"}`
@@ -521,16 +686,17 @@ function computeRenderFingerprint(): string {
     transcriptLoading: state.transcriptLoading,
     transcriptLen: state.transcriptText.length,
     transcriptTail: state.transcriptText.slice(-80),
-    runs: state.runs.map((r) => `${r.runId}:${r.status}:${r.updatedAt}`),
     activeRun: state.activeRun
       ? {
           runId: state.activeRun.runId,
           status: state.activeRun.status,
+          isLive: state.activeRun.isLive,
           updatedAt: state.activeRun.updatedAt,
-          scout: `${state.activeRun.scout.status}:${state.activeRun.scout.telemetry.totalInputTokens}:${state.activeRun.scout.toolCalls.length}`,
+          error: state.activeRun.error ?? "",
+          scout: `${state.activeRun.scout.status}:${state.activeRun.scout.telemetry.totalInputTokens}:${state.activeRun.scout.telemetry.contextUsedTokens ?? 0}:${state.activeRun.scout.toolCalls.length}:${state.activeRun.scout.lastActivity ?? ""}`,
           crows: state.activeRun.crows.map(
             (c) =>
-              `${c.id}:${c.status}:${c.telemetry.totalInputTokens}:${c.telemetry.totalCacheReadTokens}:${c.telemetry.totalOutputTokens}:${c.toolCalls.length}:${c.lastActivity ?? ""}`,
+              `${c.id}:${c.status}:${c.telemetry.totalInputTokens}:${c.telemetry.totalCacheReadTokens}:${c.telemetry.totalOutputTokens}:${c.telemetry.contextUsedTokens ?? 0}:${c.toolCalls.length}:${c.touchedFiles.length}:${c.lastActivity ?? ""}`,
           ),
           hygiene: state.activeRun.hygieneChecks.length,
         }
@@ -538,22 +704,18 @@ function computeRenderFingerprint(): string {
   });
 }
 
-function shouldDeferPollRender(): boolean {
-  const activeEl = document.activeElement;
-  if (activeEl && activeEl.id === "cc-run-select") {
-    return true;
-  }
+function shouldDeferMainRender(): boolean {
   const sel = window.getSelection?.();
   if (sel && !sel.isCollapsed) {
-    const transcriptEl = document.querySelector(".cc-transcript");
-    if (transcriptEl && sel.anchorNode && transcriptEl.contains(sel.anchorNode)) {
+    const mainEl = document.getElementById("cc-main");
+    if (mainEl && sel.anchorNode && mainEl.contains(sel.anchorNode)) {
       return true;
     }
   }
   return false;
 }
 
-function renderSessionCard(_run: MurderRunState, s: SessionState): string {
+function renderSessionCard(run: MurderRunState, s: SessionState): string {
   const selected = state.selectedSessionId === s.id ? " selected" : "";
   const hitVal = s.telemetry.overallCacheHitPct ?? s.telemetry.turn1CacheHitPct;
   const isMultiTurn = s.telemetry.turns.length > 1 || s.toolCalls.length > 1;
@@ -568,12 +730,22 @@ function renderSessionCard(_run: MurderRunState, s: SessionState): string {
   const hitPct = hitVal ?? 0;
   const hitTone = hitPct >= 80 ? "ok" : hitPct >= 40 ? "warn" : "";
 
-  const files = Array.from(new Set([...s.touchedFiles, ...s.ownedFiles])).slice(0, 6);
+  const allFiles = Array.from(new Set([...s.touchedFiles, ...s.ownedFiles]));
+  const fileCardKey = `${run.runId}:${s.id}`;
+  const filesExpanded = expandedFileCards.has(fileCardKey);
+  const visibleFiles = filesExpanded ? allFiles : allFiles.slice(0, 6);
+  const hiddenFileCount = Math.max(0, allFiles.length - visibleFiles.length);
+
+  const runLive = isLiveActiveRun(run);
   const running =
-    s.status === "RUNNING" || s.status === "FORKED" || s.status === "WARMING";
+    runLive && (s.status === "RUNNING" || s.status === "FORKED" || s.status === "WARMING");
+  const elapsedMs = getLiveElapsedMs(s, runLive);
+  const ctxUsed = s.telemetry.contextUsedTokens;
+  const ctxWin = s.telemetry.contextWindowTokens;
+  const cancelConfirming = state.confirmingCancelKey === s.taskId;
 
   return `
-    <div class="cc-card${selected}">
+    <div class="cc-card cc-card-clickable${selected}" data-card-peek="${escapeHtml(s.id)}">
       <div class="cc-card-top">
         <div>
           <div class="cc-card-id">${escapeHtml(s.taskId)}</div>
@@ -602,7 +774,8 @@ function renderSessionCard(_run: MurderRunState, s: SessionState): string {
         <span>in: ${formatNum(s.telemetry.totalInputTokens)}</span>
         <span>cache: ${formatNum(s.telemetry.totalCacheReadTokens)}</span>
         <span>out: ${formatNum(s.telemetry.totalOutputTokens)}</span>
-        <span>time: ${formatDuration(s.durationMs)}</span>
+        ${ctxUsed ? `<span>ctx: ${formatNum(ctxUsed)}${ctxWin ? `/${formatNum(ctxWin)}` : ""}</span>` : ""}
+        <span data-live-elapsed="${escapeHtml(s.id)}">time: ${formatDuration(elapsedMs)}</span>
         <span>tools: ${s.toolCalls.length}</span>
       </div>
 
@@ -611,13 +784,19 @@ function renderSessionCard(_run: MurderRunState, s: SessionState): string {
       </div>
 
       ${
-        files.length > 0
-          ? `<div class="cc-chips">${files
+        allFiles.length > 0
+          ? `<div class="cc-chips">${visibleFiles
               .map(
                 (f) =>
-                  `<button type="button" class="cc-file-chip" data-open-file="${escapeHtml(f)}" title="Open in Antigravity file viewer">${escapeHtml(f)}</button>`,
+                  `<button type="button" class="cc-file-chip" data-open-file="${escapeHtml(f)}" title="${escapeHtml(f)}">${escapeHtml(formatChipPath(run.workspaceDir, f))}</button>`,
               )
-              .join("")}</div>`
+              .join("")}${
+              hiddenFileCount > 0
+                ? `<button type="button" class="cc-file-chip cc-file-chip-more" data-toggle-files="${escapeHtml(s.id)}">+${hiddenFileCount} more</button>`
+                : filesExpanded && allFiles.length > 6
+                  ? `<button type="button" class="cc-file-chip cc-file-chip-more" data-toggle-files="${escapeHtml(s.id)}">Show less</button>`
+                  : ""
+            }</div>`
           : ""
       }
 
@@ -632,7 +811,7 @@ function renderSessionCard(_run: MurderRunState, s: SessionState): string {
         }
         ${
           running && s.role !== "scout"
-            ? `<button type="button" class="cc-btn cc-btn-danger" data-cancel="${escapeHtml(s.taskId)}">Cancel</button>`
+            ? `<button type="button" class="cc-btn cc-btn-danger${cancelConfirming ? " cc-btn-confirming" : ""}" data-cancel="${escapeHtml(s.taskId)}">${cancelConfirming ? "Confirm Cancel?" : "Cancel"}</button>`
             : ""
         }
       </div>
@@ -700,7 +879,16 @@ function renderUsageStrip(run: MurderRunState | null): string {
     ].filter(Boolean);
     if (pieces.length > 0) footParts.push(`Run burn: ${pieces.join(" · ")}`);
   }
-  if (!quota && !state.quotaLoading) {
+  if (quota?.capturedAt) {
+    const d = new Date(quota.capturedAt);
+    if (!Number.isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      const ss = String(d.getSeconds()).padStart(2, "0");
+      const cadence = isLiveActiveRun(run) ? "30s" : "60s";
+      footParts.push(`Synced ${hh}:${mm}:${ss} (auto ${cadence})`);
+    }
+  } else if (!state.quotaLoading) {
     footParts.push("Live 5h/Weekly limits unavailable (run `agy /usage` or click Refresh)");
   }
 
@@ -719,44 +907,12 @@ function renderUsageStrip(run: MurderRunState | null): string {
   `;
 }
 
-function render(force = false): void {
+function ensureShellMounted(): void {
+  if (shellMounted) return;
   const root = document.getElementById("root");
   if (!root) return;
 
-  if (!force && shouldDeferPollRender()) {
-    renderHotBarOnly();
-    return;
-  }
-
-  const nextFp = computeRenderFingerprint();
-  if (!force && nextFp === lastRenderFingerprint) {
-    renderHotBarOnly();
-    return;
-  }
-  lastRenderFingerprint = nextFp;
-
-  // Preserve transcript scroll position (and sticky-bottom if user was already at bottom)
-  const prevTranscript = root.querySelector(".cc-transcript") as HTMLPreElement | null;
-  const prevScrollTop = prevTranscript ? prevTranscript.scrollTop : null;
-  const wasAtBottom = prevTranscript
-    ? prevTranscript.scrollHeight - prevTranscript.scrollTop - prevTranscript.clientHeight < 24
-    : false;
-
-  const run = state.activeRun;
-
-  const runSelector =
-    state.runs.length > 0
-      ? `<select class="cc-select" id="cc-run-select" aria-label="Select Murder run" title="${escapeHtml(run?.runId ?? "Select Murder run")}">
-          ${state.runs
-            .map(
-              (r) =>
-                `<option value="${escapeHtml(r.runId)}" ${r.runId === run?.runId ? "selected" : ""}>${escapeHtml(formatRunOptionLabel(r))}</option>`,
-            )
-            .join("")}
-        </select>`
-      : "";
-
-  const headerHtml = `
+  root.innerHTML = `
     <header class="cc-header">
       <div class="cc-brand">
         <svg class="cc-logo-mark" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Crowd Control">
@@ -791,30 +947,120 @@ function render(force = false): void {
                 <path transform="translate(884,0)" d="M 4,18 V 73 Q 4,86 17,86 H 24"/>
               </g>
             </svg>
-            ${run ? `<span class="${pillClass(run.status)}">${escapeHtml(run.status)}</span>` : ""}
+            <span id="cc-header-status"></span>
           </div>
-          <div class="cc-subtitle">Master · Scout · Fork · Murder</div>
+          <div class="cc-subtitle" id="cc-header-subtitle">Master · Scout · Fork · Murder</div>
         </div>
       </div>
       <div class="cc-header-controls">
-        ${runSelector}
-        <button type="button" class="cc-btn" id="cc-refresh-btn" ${state.refreshing ? "disabled" : ""}>${state.refreshing ? "Refreshing..." : "Refresh"}</button>
-        ${
-          run && isActiveStatus(run.status)
-            ? `<button type="button" class="cc-btn cc-btn-danger" id="cc-cancel-all-btn">Stop Murder</button>`
-            : ""
-        }
+        <select class="cc-select" id="cc-run-select" aria-label="Select Murder run" style="display:none"></select>
+        <button type="button" class="cc-btn" id="cc-refresh-btn">Refresh</button>
+        <button type="button" class="cc-btn cc-btn-danger" id="cc-cancel-all-btn" style="display:none">Stop Murder</button>
       </div>
     </header>
+    <div id="cc-toast-slot" aria-live="polite"></div>
+    <main id="cc-main" class="cc-main"></main>
   `;
 
-  const toastHtml = state.toast
-    ? `<div class="cc-toast cc-toast-${state.toast.tone}" role="status">${escapeHtml(state.toast.message)}</div>`
-    : "";
+  bindDelegatedEvents(root);
+  shellMounted = true;
+}
+
+function renderToastSlot(): void {
+  const slot = document.getElementById("cc-toast-slot");
+  if (!slot) return;
+  const parts: string[] = [];
+  if (state.toast) {
+    parts.push(
+      `<div class="cc-toast cc-toast-${state.toast.tone}" role="status">${escapeHtml(state.toast.message)}</div>`,
+    );
+  }
+  if (state.lastError) {
+    parts.push(`<div class="cc-toast cc-toast-err" role="alert">${escapeHtml(state.lastError)}</div>`);
+  }
+  slot.innerHTML = parts.join("");
+}
+
+function renderHeaderControls(): void {
+  const run = state.activeRun;
+  const statusSlot = document.getElementById("cc-header-status");
+  if (statusSlot) {
+    statusSlot.innerHTML = run
+      ? `<span class="${pillClass(run.status)}">${escapeHtml(run.status)}</span>`
+      : "";
+  }
+
+  const refreshBtn = document.getElementById("cc-refresh-btn") as HTMLButtonElement | null;
+  if (refreshBtn) {
+    refreshBtn.disabled = state.refreshing;
+    refreshBtn.textContent = state.refreshing ? "Refreshing..." : "Refresh";
+  }
+
+  const cancelAllBtn = document.getElementById("cc-cancel-all-btn") as HTMLButtonElement | null;
+  if (cancelAllBtn) {
+    const canStop = Boolean(run && isActiveStatus(run.status));
+    cancelAllBtn.style.display = canStop ? "" : "none";
+    const confirming = state.confirmingCancelKey === "ALL";
+    cancelAllBtn.textContent = confirming
+      ? "Confirm Stop?"
+      : run && run.isLive === false
+        ? "Clear Stale Run"
+        : "Stop Murder";
+    cancelAllBtn.classList.toggle("cc-btn-confirming", confirming);
+  }
+
+  const selectEl = document.getElementById("cc-run-select") as HTMLSelectElement | null;
+  if (selectEl) {
+    if (state.runs.length === 0) {
+      selectEl.style.display = "none";
+    } else {
+      selectEl.style.display = "";
+      selectEl.title = run?.runId ?? "Select Murder run";
+      const fp = `${run?.runId ?? ""}|${state.runs.map((r) => `${r.runId}:${r.status}`).join(",")}`;
+      if (!selectDropdownOpen && fp !== lastRunsOptionFingerprint) {
+        lastRunsOptionFingerprint = fp;
+        selectEl.innerHTML = state.runs
+          .map(
+            (r) =>
+              `<option value="${escapeHtml(r.runId)}" ${r.runId === run?.runId ? "selected" : ""}>${escapeHtml(formatRunOptionLabel(r))}</option>`,
+          )
+          .join("");
+      }
+    }
+  }
+}
+
+function render(force = false): void {
+  ensureShellMounted();
+  renderHeaderControls();
+  renderToastSlot();
+
+  const mainEl = document.getElementById("cc-main");
+  if (!mainEl) return;
+
+  if (!force && shouldDeferMainRender()) {
+    renderLiveClocksOnly();
+    return;
+  }
+
+  const nextFp = computeMainFingerprint();
+  if (!force && nextFp === lastMainFingerprint) {
+    renderLiveClocksOnly();
+    return;
+  }
+  lastMainFingerprint = nextFp;
+
+  // Preserve transcript scroll position (and sticky-bottom if user was already at bottom)
+  const prevTranscript = mainEl.querySelector(".cc-transcript") as HTMLPreElement | null;
+  const prevScrollTop = prevTranscript ? prevTranscript.scrollTop : null;
+  const wasAtBottom = prevTranscript
+    ? prevTranscript.scrollHeight - prevTranscript.scrollTop - prevTranscript.clientHeight < 24
+    : false;
+
+  const run = state.activeRun;
 
   if (state.bootError) {
-    root.innerHTML = `
-      ${headerHtml}
+    mainEl.innerHTML = `
       <div class="cc-empty" style="border-color: var(--cc-danger-border)">
         <h3>Failed to Connect to Antigravity Bridge</h3>
         <p>${escapeHtml(state.bootError)}</p>
@@ -823,15 +1069,11 @@ function render(force = false): void {
         </div>
       </div>
     `;
-    bindEvents();
     return;
   }
 
   if (!run) {
-    root.innerHTML = `
-      ${headerHtml}
-      ${toastHtml}
-      ${state.lastError ? `<div class="cc-toast cc-toast-err">${escapeHtml(state.lastError)}</div>` : ""}
+    mainEl.innerHTML = `
       ${renderUsageStrip(null)}
       <div class="cc-empty">
         <h3>No Active Murder Run Yet</h3>
@@ -839,7 +1081,6 @@ function render(force = false): void {
         <div class="cc-armed-hint"><span class="cc-pulse-dot"></span>Armed &amp; listening for live Scout / Murder runs</div>
       </div>
     `;
-    bindEvents();
     return;
   }
 
@@ -896,13 +1137,17 @@ function render(force = false): void {
 
   const peekDrawerHtml = selectedSession
     ? `
-      <section class="cc-drawer">
+      <section class="cc-drawer" id="cc-peek-drawer">
         <div class="cc-card-top">
           <div>
             <div class="cc-card-id">LIVE PEEK · ${escapeHtml(selectedSession.taskId)}</div>
             <div class="cc-card-title">${escapeHtml(selectedSession.title)}</div>
           </div>
-          <button type="button" class="cc-btn" id="cc-close-peek">Close Peek</button>
+          <div class="cc-drawer-actions">
+            <button type="button" class="cc-btn" id="cc-copy-peek">Copy</button>
+            <button type="button" class="cc-btn" id="cc-expand-peek">${state.peekExpanded ? "Compact" : "Expand"}</button>
+            <button type="button" class="cc-btn" id="cc-close-peek">Close</button>
+          </div>
         </div>
         ${
           selectedSession.toolCalls.length > 0
@@ -915,7 +1160,7 @@ function render(force = false): void {
                 .join("")}</div>`
             : ""
         }
-        <pre class="cc-transcript">${
+        <pre class="cc-transcript${state.peekExpanded ? " expanded" : ""}">${
           state.transcriptLoading
             ? "Loading live transcript..."
             : escapeHtml(state.transcriptText || "(No transcript output yet)")
@@ -950,11 +1195,7 @@ function render(force = false): void {
   const modeLabel =
     run.executionMode === "direct-cold" ? "DIRECT COLD" : "SCOUT + FORK";
 
-  root.innerHTML = `
-    ${headerHtml}
-    ${toastHtml}
-    ${state.lastError ? `<div class="cc-toast cc-toast-err">${escapeHtml(state.lastError)}</div>` : ""}
-
+  mainEl.innerHTML = `
     <section class="cc-kpi-grid">
       <div class="cc-kpi">
         <div class="cc-kpi-label">Murder Profile</div>
@@ -1015,82 +1256,143 @@ function render(force = false): void {
   `;
 
   // Restore scroll position on live transcript drawer
-  const nextTranscript = root.querySelector(".cc-transcript") as HTMLPreElement | null;
+  const nextTranscript = mainEl.querySelector(".cc-transcript") as HTMLPreElement | null;
   if (nextTranscript && prevScrollTop !== null) {
     nextTranscript.scrollTop = wasAtBottom ? nextTranscript.scrollHeight : prevScrollTop;
   }
 
-  bindEvents();
+  if (pendingScrollToPeek) {
+    pendingScrollToPeek = false;
+    const drawer = document.getElementById("cc-peek-drawer");
+    drawer?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 }
 
-function bindEvents(): void {
-  const retryBootBtn = document.getElementById("cc-retry-boot-btn");
-  retryBootBtn?.addEventListener("click", () => {
-    void boot();
-  });
-
-  const refreshBtn = document.getElementById("cc-refresh-btn");
-  refreshBtn?.addEventListener("click", () => {
-    void refreshRunsAndActive(state.activeRun?.runId, true);
-    void refreshQuota(true);
-  });
-
-  const runSelect = document.getElementById("cc-run-select") as HTMLSelectElement | null;
-  runSelect?.addEventListener("change", () => {
-    state.selectedSessionId = null;
-    state.transcriptText = "";
-    const chosen = state.runs.find((r) => r.runId === runSelect.value);
-    userPinnedRunId = chosen && isActiveStatus(chosen.status) ? null : runSelect.value;
-    void refreshRunsAndActive(runSelect.value, true);
-  });
-
-  const cancelAllBtn = document.getElementById("cc-cancel-all-btn");
-  cancelAllBtn?.addEventListener("click", () => {
-    if (state.activeRun) void cancelCrowAction(state.activeRun.runId);
-  });
-
-  const closePeek = document.getElementById("cc-close-peek");
-  closePeek?.addEventListener("click", () => {
-    state.selectedSessionId = null;
-    state.transcriptText = "";
-    render(true);
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-peek]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sid = btn.getAttribute("data-peek");
-      if (sid && state.activeRun) {
-        void loadTranscript(state.activeRun.runId, sid);
+function bindDelegatedEvents(root: HTMLElement): void {
+  const selectEl = document.getElementById("cc-run-select") as HTMLSelectElement | null;
+  if (selectEl) {
+    selectEl.addEventListener("mousedown", () => {
+      selectDropdownOpen = true;
+    });
+    selectEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === " " || ev.key === "Enter") {
+        selectDropdownOpen = true;
       }
     });
-  });
+    selectEl.addEventListener("blur", () => {
+      selectDropdownOpen = false;
+      renderHeaderControls();
+    });
+    selectEl.addEventListener("change", () => {
+      selectDropdownOpen = false;
+      clearCancelConfirm(false);
+      state.selectedSessionId = null;
+      state.transcriptText = "";
+      const chosen = state.runs.find((r) => r.runId === selectEl.value);
+      userPinnedRunId = chosen && isLiveActiveRun(chosen) ? null : selectEl.value;
+      void refreshRunsAndActive(selectEl.value, true);
+    });
+  }
 
-  document.querySelectorAll<HTMLButtonElement>("[data-cancel]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tid = btn.getAttribute("data-cancel");
-      if (tid && state.activeRun) {
-        void cancelCrowAction(state.activeRun.runId, tid);
+  root.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+
+    const btn = target.closest<HTMLElement>("button");
+    if (btn) {
+      if (btn.id === "cc-retry-boot-btn") {
+        void boot();
+        return;
       }
-    });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-open-file]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const f = btn.getAttribute("data-open-file");
-      if (f && state.activeRun) {
-        void openFileInAuxPane(state.activeRun.workspaceDir, f);
+      if (btn.id === "cc-refresh-btn") {
+        clearCancelConfirm(false);
+        void refreshRunsAndActive(state.activeRun?.runId, true);
+        void refreshQuota(true, false);
+        return;
       }
-    });
-  });
+      if (btn.id === "cc-cancel-all-btn") {
+        if (state.activeRun) {
+          requestCancelWithConfirm("ALL", state.activeRun.runId);
+        }
+        return;
+      }
+      if (btn.id === "cc-close-peek") {
+        state.selectedSessionId = null;
+        state.transcriptText = "";
+        render(true);
+        return;
+      }
+      if (btn.id === "cc-expand-peek") {
+        state.peekExpanded = !state.peekExpanded;
+        render(true);
+        return;
+      }
+      if (btn.id === "cc-copy-peek") {
+        void copyTextToClipboard(state.transcriptText || "").then((ok) => {
+          showToast(ok ? "Copied transcript to clipboard" : "Clipboard copy unavailable", ok ? "ok" : "warn");
+        });
+        return;
+      }
 
-  document.querySelectorAll<HTMLButtonElement>("[data-attach]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sid = btn.getAttribute("data-attach");
-      const run = state.activeRun;
-      if (!sid || !run) return;
-      const target = sid === "scout" ? run.scout : run.crows.find((c) => c.id === sid);
-      if (target) void attachCrowToPrompt(target);
-    });
+      const peekId = btn.getAttribute("data-peek");
+      if (peekId && state.activeRun) {
+        const isNew = state.selectedSessionId !== peekId;
+        void loadTranscript(state.activeRun.runId, peekId, false, isNew);
+        return;
+      }
+
+      const cancelTid = btn.getAttribute("data-cancel");
+      if (cancelTid && state.activeRun) {
+        requestCancelWithConfirm(cancelTid, state.activeRun.runId, cancelTid);
+        return;
+      }
+
+      const openFile = btn.getAttribute("data-open-file");
+      if (openFile && state.activeRun) {
+        void openFileInAuxPane(state.activeRun.workspaceDir, openFile);
+        return;
+      }
+
+      const toggleFilesId = btn.getAttribute("data-toggle-files");
+      if (toggleFilesId && state.activeRun) {
+        const key = `${state.activeRun.runId}:${toggleFilesId}`;
+        if (expandedFileCards.has(key)) {
+          expandedFileCards.delete(key);
+        } else {
+          expandedFileCards.add(key);
+        }
+        render(true);
+        return;
+      }
+
+      const attachId = btn.getAttribute("data-attach");
+      if (attachId && state.activeRun) {
+        const targetSession =
+          attachId === "scout"
+            ? state.activeRun.scout
+            : state.activeRun.crows.find((c) => c.id === attachId);
+        if (targetSession) void attachCrowToPrompt(targetSession);
+        return;
+      }
+      return;
+    }
+
+    // Clicking anywhere on a session card (outside inner buttons/chips) opens live peek
+    const card = target.closest<HTMLElement>("[data-card-peek]");
+    if (card && state.activeRun) {
+      const sel = window.getSelection?.();
+      if (sel && !sel.isCollapsed) return;
+      const sid = card.getAttribute("data-card-peek");
+      if (sid) {
+        const isNew = state.selectedSessionId !== sid;
+        void loadTranscript(state.activeRun.runId, sid, false, isNew);
+      }
+      return;
+    }
+
+    if (state.confirmingCancelKey !== null) {
+      clearCancelConfirm(true);
+    }
   });
 }
 
@@ -1142,8 +1444,18 @@ async function boot(): Promise<void> {
     state.canUpdateContext = Boolean(caps?.updateModelContext);
     state.canSendMessage = Boolean(caps?.message);
 
+    if (!focusListenersBound) {
+      focusListenersBound = true;
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) maybeRefreshStaleQuotaOnFocus();
+      });
+      window.addEventListener("focus", () => {
+        maybeRefreshStaleQuotaOnFocus();
+      });
+    }
+
     await refreshRunsAndActive(undefined, true);
-    void refreshQuota(false);
+    void refreshQuota(false, false);
   } catch (err) {
     state.bootError = err instanceof Error ? err.message : String(err);
     render(true);

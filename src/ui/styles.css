@@ -48,6 +48,12 @@ html, body {
   gap: 11px;
 }
 
+.cc-main {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
 .cc-header {
   display: flex;
   align-items: center;
@@ -151,6 +157,12 @@ html, body {
   background: var(--cc-danger-bg);
   border-color: var(--cc-danger-border);
   color: var(--cc-danger);
+}
+
+.cc-btn-confirming {
+  background: var(--cc-danger);
+  border-color: var(--cc-danger);
+  color: #ffffff;
 }
 
 .cc-toast {
@@ -336,6 +348,15 @@ html, body {
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  transition: border-color 120ms ease;
+}
+
+.cc-card-clickable {
+  cursor: pointer;
+}
+
+.cc-card-clickable:hover {
+  border-color: var(--cc-border);
 }
 
 .cc-card.selected {
@@ -440,6 +461,13 @@ html, body {
   color: var(--cc-accent-text);
 }
 
+.cc-file-chip-more {
+  background: var(--cc-accent-bg);
+  border-color: var(--cc-accent-border);
+  color: var(--cc-accent-text);
+  font-weight: 600;
+}
+
 .cc-actions {
   display: flex;
   gap: 6px;
@@ -457,6 +485,13 @@ html, body {
   gap: 8px;
 }
 
+.cc-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .cc-transcript {
   background: var(--cc-bg);
   border: 1px solid var(--cc-border-subtle);
@@ -470,6 +505,10 @@ html, body {
   max-height: 360px;
   overflow: auto;
   color: var(--cc-text);
+}
+
+.cc-transcript.expanded {
+  max-height: 70vh;
 }
 
 .cc-hygiene-list {
