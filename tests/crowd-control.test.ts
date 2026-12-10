@@ -105,6 +105,7 @@ describe("Fork Hygiene & Core Primitives", () => {
       scopeSummary: "Warm auth files",
       targetFiles: ["src/auth.ts"],
     });
+    expect(cleanPrompt).toContain("parallel read batches");
     expect(checkScoutPrefixHygiene(cleanPrompt, false).passed).toBe(true);
 
     const dirtyPrompt = `${cleanPrompt}\nGenerated at 2026-12-05T23:00:00Z for TASK_ID: CROW-01`;
@@ -617,6 +618,10 @@ describe("MCP-to-ACP Server, Murder Monitor MCP App & Recursion Guard", () => {
       expect(forkStructured.done).toBe(true);
       expect(forkStructured.run.status).toBe("COMPLETED");
       expect(forkStructured.run.crows[0].telemetry.turn1CacheHitPct).toBeGreaterThanOrEqual(94);
+      // Verify Master summary surfaces Crow PROVENANCE and KEY_FINDINGS (no forced extra peek round-trip)
+      const forkText = ((forkRes.content as Array<{ text?: string }>)[0]?.text ?? "");
+      expect(forkText).toContain("PROVENANCE: edited src/mcp-a.ts");
+      expect(forkText).toContain("KEY_FINDINGS:");
 
       // 5. App-only transcript peek returns full text without inflating Master calls
       const transcriptRes = await client.callTool({

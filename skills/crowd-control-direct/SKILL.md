@@ -69,14 +69,14 @@ Master **must not**:
    - `sharedFiles` (only the shared spec/types files each Crow actually needs to inspect),
    - `planPath` or `planText`,
    - `crows`: array of complete **9-section Delegation Contracts** (`taskId`, `roleTitle`, `goal`, `minimalContext`, `inputs`, `ownedFiles`, `nonGoals`, `instructions`, `constraints`, `verificationPlan`, `successCriteria`, `blockedProtocol`),
-   - `wait: true`, `maxWaitMs: 180000`, `closeWhenDone: true` (or `false` if keeping the session handle open for an immediate Verifier wave).
+   - `wait: true`, `maxWaitMs: 120000`, `closeWhenDone: true` (or `false` if keeping the session handle open for an immediate Verifier wave). If `DONE: false` on a large suite, schedule a **4-minute (`DurationSeconds: 240`)** cache-warm wakeup calling `crowd_control_wait_murder({ runId, maxWaitMs: 0 })`.
 2. While `crowd_control_dispatch_cold` runs, the auto-opened **Murder Monitor** side panel automatically discovers and streams each cold Crow live (`DIRECT COLD` mode). If dispatching with `wait: false`, call `crowd_control_monitor({ runId })` to ensure the side panel focuses the new run.
 
 ### Phase D — Verify & Integrate
 1. Inspect every Crow's Canonical Output Contract (`STATUS`, `RESULT`, `ARTIFACTS`, `VERIFICATION`, `RISKS_OR_GAPS`).
 2. Run a mechanical verification check (e.g., `bun test` / typecheck) or dispatch an independent Verifier Crow (`isVerifier: true`, `ownedFiles: []`) for material changes.
 3. For any failed or incomplete Crow, classify the defect (Instruction / Input / Capability / Execution / Requirement conflict) and dispatch a targeted revision Crow (max 2 retries) rather than rewriting inline.
-4. Close the ACP run cleanly and deliver the final integrated summary with exact provenance.
+4. Close the ACP run cleanly (`crowd_control_close({ runId })` if `closeWhenDone` was `false`) and deliver the final integrated summary with exact provenance.
 
 ---
 

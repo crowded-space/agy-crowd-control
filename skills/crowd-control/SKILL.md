@@ -3,12 +3,13 @@ name: crowd-control
 description: >-
   Orchestrate complex multi-file work in Antigravity 2.0 using a strict
   Control-Plane Master -> Scout -> Fork -> Murder (Crows) pipeline over
-  `agy acp` `session/fork`. Warms shared codebase KV cache once with a
-  light-model Scout, forks a parallel Murder of Crows with ~90-95% Turn-1
-  cache hits, enforces 9-section delegation contracts, and streams live
-  progress to the Murder Monitor side panel. Use for `/crowd-control`,
-  multi-file refactors, parallel execution, delegation-first master workflow,
-  or keeping the Master session lean and quota-efficient.
+  `agy acp` `session/fork`. Warms shared codebase context once with a
+  light-model Scout, forks a parallel Murder of Crows (~85% intra-Crow KV
+  hits today; ~90-95% Turn-1 target with upstream cross-fork sharing),
+  enforces 9-section delegation contracts, and streams live progress to the
+  Murder Monitor side panel. Use for `/crowd-control`, multi-file refactors,
+  parallel execution, delegation-first master workflow, or keeping the Master
+  session lean and quota-efficient.
 ---
 
 # Crowd-Control (`Master → Scout → Fork → Murder`)
@@ -19,7 +20,7 @@ Crowd-Control combines strict hierarchical Control-Plane discipline with **zero-
 
 - **Master (Control Plane — Heavy Model in Antigravity 2.0):** Owns the user objective, `plan.md`, task DAG, disjoint file ownership, delegation contracts, verification gates, and final integration. Never bloats its own context with raw grep outputs, full file sweeps, or compiler logs.
 - **Scout (Shared KV Warmer — Light Model via `agy acp` `session/new`):** Reads `plan.md` and target codebase files **once** under strict read-only instructions (while keeping the full Worker tool schema intact), paying the uncached prefill cost once.
-- **Murder (Parallel Execution Fleet of Crows — Same Light Model via `session/fork`):** Immediately forked *N* times from the warm Scout session. Each **Crow** receives its self-contained 9-section contract strictly as the **post-fork user message**, achieving ~90–95% Turn-1 KV cache hit, executing in parallel (< 3 min time-box), and returning a compact **Canonical Crow Output Contract**.
+- **Murder (Parallel Execution Fleet of Crows — Same Light Model via `session/fork`):** Immediately forked *N* times from the warm Scout session. Each **Crow** receives its self-contained 9-section contract strictly as the **post-fork user message**, executing in parallel with ~85% intra-Crow KV cache hits today (~90–95% Turn-1 target once upstream cross-fork KV sharing lands), and returning a compact **Canonical Crow Output Contract**.
 - **Verifier Crow (Independent Reviewer):** Checks diffs and test outcomes against binary acceptance criteria. Route browser/UI playtesting to Antigravity's built-in `browser` subagent when visual verification is required.
 
 > **Reference docs (read on demand):**
@@ -36,7 +37,7 @@ Master **may**:
 - clarify requirements, run `crowd_control_doctor`, and confirm the Murder profile via `ask_question`;
 - track phases via `update_steps` and `update_focus`;
 - write `plan.md` (artifact or workspace plan) and define the DAG + disjoint `ownedFiles`;
-- invoke `crowd_control_scout`, `crowd_control_fork_murder`, `crowd_control_wait_murder`, `crowd_control_peek`, `crowd_control_monitor`, and `crowd_control_cancel`;
+- invoke `crowd_control_scout`, `crowd_control_fork_murder`, `crowd_control_wait_murder`, `crowd_control_peek`, `crowd_control_monitor`, `crowd_control_close`, and `crowd_control_cancel`;
 - inspect compact Canonical Crow Reports and make integration/revision decisions;
 - perform **mechanical control checks** (confirming a file exists, checking `git status --short`, verifying all `TASK_ID`s reached terminal state).
 
@@ -98,7 +99,7 @@ Every run must obey all four laws (full mechanics in [references/fork-hygiene.md
 1. **Fork immediately** (within seconds of Scout completion) so all Crows hit the hot KV cache:
    - Call `crowd_control_fork_murder` with `runId` and an array of self-contained **9-section Crow Contracts** (see [references/crow-contract-template.md](./references/crow-contract-template.md)).
    - Ensure every parallel execution Crow declares **disjoint `ownedFiles`**.
-   - Use `wait: true` (default, up to `maxWaitMs: 120000`) for short runs, or `wait: false` followed by `crowd_control_wait_murder` if you want to report the live Murder Monitor immediately while Crows work.
+   - Use `wait: true` (default, up to `maxWaitMs: 120000`) for short runs. Crows run with **no hard ACP timeout** by default; if `DONE: false` on a large suite, schedule a **4-minute (`DurationSeconds: 240` — never `120s`)** cache-warm wakeup calling `crowd_control_wait_murder({ runId, maxWaitMs: 0 })` until all Crows settle.
 2. Remind the user they can **peek any Crow live** inside the **Murder Monitor** side panel (streaming transcript, Turn-1 KV cache hit %, tool calls, clickable file tabs, and Cancel button) at zero Master token cost.
 3. Track task states: `PLANNED → READY → RUNNING → BLOCKED | COMPLETED → VERIFIED → ACCEPTED`.
 
@@ -112,7 +113,7 @@ Every run must obey all four laws (full mechanics in [references/fork-hygiene.md
 ### Phase F — Integrate & Teardown
 1. Reconcile accepted Crow outputs against the user's objective.
 2. For defects or conflicts, classify the failure (Section 5) and dispatch a **targeted revision Crow** rather than rewriting code inline in Master.
-3. Close the ACP run cleanly (`closeWhenDone: true` on the final `crowd_control_wait_murder` or `crowd_control_cancel` after completion) so no idle `agy acp` process lingers.
+3. Close the ACP run cleanly (`closeWhenDone: true` on the final `crowd_control_fork_murder` / `crowd_control_wait_murder`, or `crowd_control_close({ runId })`) so no idle `agy acp` process lingers.
 4. Update `update_steps` with all steps `done` and deliver the final integrated summary with provenance and KV cache telemetry.
 
 ---

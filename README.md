@@ -173,7 +173,7 @@ Or copy/symlink the repository folder directly into `~/.gemini/config/plugins/cr
 ```bash
 bun run typecheck                           # Strict TypeScript check
 bun run build                               # Bundles dist/monitor.html, dist/mcp-server.mjs, dist/orchestrate.mjs
-bun test                                    # Runs 23 unit/E2E tests (fork hygiene, /usage quota parser, MCP App, grader, plugin compliance)
+bun test                                    # Runs unit & E2E tests (fork hygiene, /usage quota parser, MCP App, grader, plugin compliance)
 bun run probe:fork-cache                    # Reproduces the 5-turn live agy acp session/fork Turn-1 cache probe
 bun run probe:pingpong --suite ledger       # Reproduces single-neon vs inline orchestrator exit_plan_mode Hard Cliff (ledger|gate|stream)
 bun run benchmark:3arm --suite ledger       # Runs the full 3-Arm benchmark (inline vs poc vs oc; ledger|gate|stream)

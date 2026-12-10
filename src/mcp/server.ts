@@ -79,12 +79,14 @@ function summarizeRunForMaster(run: MurderRunState): string {
   if (run.crows.length > 0) {
     lines.push("", "MURDER_REPORTS:");
     for (const crow of run.crows) {
-      const hit =
+      const hitLabel =
         crow.telemetry.turn1CacheHitPct !== null
-          ? `${crow.telemetry.turn1CacheHitPct.toFixed(1)}%`
-          : "N/A";
+          ? `turn1_kv_hit=${crow.telemetry.turn1CacheHitPct.toFixed(1)}%`
+          : crow.telemetry.overallCacheHitPct !== null
+            ? `agg_kv_hit=${crow.telemetry.overallCacheHitPct.toFixed(1)}%`
+            : "kv_hit=N/A";
       lines.push(
-        `- [${crow.taskId}] ${crow.title} | status=${crow.status} | turn1_kv_hit=${hit} | in=${crow.telemetry.totalInputTokens} cache=${crow.telemetry.totalCacheReadTokens} out=${crow.telemetry.totalOutputTokens}`,
+        `- [${crow.taskId}] ${crow.title} | status=${crow.status} | ${hitLabel} | in=${crow.telemetry.totalInputTokens} cache=${crow.telemetry.totalCacheReadTokens} out=${crow.telemetry.totalOutputTokens}`,
       );
       if (crow.report) {
         lines.push(`  RESULT: ${crow.report.result}`);
@@ -92,8 +94,20 @@ function summarizeRunForMaster(run: MurderRunState): string {
         if (crow.report.artifacts.length > 0) {
           lines.push(`  ARTIFACTS: ${crow.report.artifacts.join(", ")}`);
         }
+        if (crow.report.provenance.length > 0) {
+          lines.push(`  PROVENANCE: ${crow.report.provenance.join(" | ")}`);
+        }
+        if (crow.report.keyFindings.length > 0) {
+          lines.push(`  KEY_FINDINGS: ${crow.report.keyFindings.slice(0, 4).join("; ")}`);
+        }
+        if (crow.report.assumptions.length > 0) {
+          lines.push(`  ASSUMPTIONS: ${crow.report.assumptions.join("; ")}`);
+        }
         if (crow.report.risksOrGaps.length > 0) {
           lines.push(`  RISKS_OR_GAPS: ${crow.report.risksOrGaps.join("; ")}`);
+        }
+        if (crow.report.nextAction && crow.report.nextAction.toUpperCase() !== "NONE") {
+          lines.push(`  NEXT_ACTION: ${crow.report.nextAction}`);
         }
       } else if (crow.error) {
         lines.push(`  ERROR: ${crow.error}`);
@@ -133,8 +147,8 @@ export function createCrowdControlMcpServer(options?: {
   isChildProcess?: boolean;
 }): { server: McpServer; orchestrator: MurderOrchestrator } {
   const isChild = options?.isChildProcess ?? process.env.CROWD_CONTROL_CHILD === "1";
-  const orchestrator = new MurderOrchestrator(options?.dataDir);
   const quotaCache = new LiveQuotaCache({ agyCommand: options?.agyCommand });
+  const orchestrator = new MurderOrchestrator(options?.dataDir, { quotaCache });
 
   const server = new McpServer(
     {

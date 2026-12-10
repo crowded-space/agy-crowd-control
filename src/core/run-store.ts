@@ -360,7 +360,7 @@ export class RunStore {
       "",
       `- **Status:** \`${session.status}\``,
       `- **ACP Session:** \`${session.acpSessionId ?? "pending"}\``,
-      `- **Turn-1 KV Cache Hit:** ${session.telemetry.turn1CacheHitPct !== null ? `${session.telemetry.turn1CacheHitPct.toFixed(1)}%` : "pending"}`,
+      `- **KV Cache Hit:** ${session.telemetry.turn1CacheHitPct !== null ? `${session.telemetry.turn1CacheHitPct.toFixed(1)}% (Turn 1)` : session.telemetry.overallCacheHitPct !== null ? `${session.telemetry.overallCacheHitPct.toFixed(1)}% (Agg.)` : "pending"}`,
       `- **Tokens:** input=${session.telemetry.totalInputTokens}, cache_read=${session.telemetry.totalCacheReadTokens}, output=${session.telemetry.totalOutputTokens}`,
       `- **Touched Files:** ${session.touchedFiles.length > 0 ? session.touchedFiles.map((f) => `\`${f}\``).join(", ") : "none"}`,
       "",
@@ -391,7 +391,7 @@ export class RunStore {
       "",
       "## Murder (Forked Crows)",
       "",
-      "| Task ID | Role | Status | Turn-1 Cache Hit | Input / CacheRead / Out | Duration | Last Activity |",
+      "| Task ID | Role | Status | KV Cache Hit | Input / CacheRead / Out | Duration | Last Activity |",
       "| :--- | :--- | :--- | :---: | :---: | :---: | :--- |",
     ];
 
@@ -402,7 +402,9 @@ export class RunStore {
         const hit =
           crow.telemetry.turn1CacheHitPct !== null
             ? `${crow.telemetry.turn1CacheHitPct.toFixed(1)}%`
-            : "—";
+            : crow.telemetry.overallCacheHitPct !== null
+              ? `${crow.telemetry.overallCacheHitPct.toFixed(1)}% agg`
+              : "—";
         const tok = `${crow.telemetry.totalInputTokens} / ${crow.telemetry.totalCacheReadTokens} / ${crow.telemetry.totalOutputTokens}`;
         lines.push(
           `| \`${escapeMdCell(crow.taskId)}\` | ${escapeMdCell(crow.title)} | \`${crow.status}\` | **${hit}** | ${tok} | ${formatDuration(crow.durationMs)} | ${escapeMdCell(crow.lastActivity ?? "—")} |`,

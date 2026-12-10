@@ -7,7 +7,7 @@ import {
   type AcpUsageSnapshot,
 } from "./acp-client.js";
 import { findAgyBinary, getDefaultDataDir, getInstallCommand } from "./env.js";
-import { fetchLiveQuota } from "./quota.js";
+import { fetchLiveQuota, type LiveQuotaCache } from "./quota.js";
 import {
   buildColdCrowPrompt,
   buildCrowPrompt,
@@ -39,6 +39,8 @@ interface ActiveRunContext {
   sessionByAcpId: Map<string, SessionState>;
   options: ManifestOptions;
   activeCrowPromises: Map<string, Promise<void>>;
+  pendingQuotaBefore?: Promise<void>;
+  pendingQuotaAfter?: Promise<void>;
   scoutAcpSessionId?: string;
   idleCloseTimer?: ReturnType<typeof setTimeout>;
 }
@@ -84,7 +86,8 @@ function recordUsage(session: SessionState, usage: AcpUsageSnapshot): void {
   session.telemetry.totalOutputTokens += usage.outputTokens;
   session.telemetry.totalThoughtTokens += usage.thoughtTokens ?? 0;
 
-  if (turnIndex === 1 && hitPct !== null) {
+  // Only treat Turn 1 usage as pure Turn-1 KV hit when the prompt did not span multiple tool-loop turns
+  if (turnIndex === 1 && hitPct !== null && session.toolCalls.length <= 1) {
     session.telemetry.turn1CacheHitPct = hitPct;
   }
 
@@ -99,9 +102,11 @@ function recordUsage(session: SessionState, usage: AcpUsageSnapshot): void {
 export class MurderOrchestrator {
   public readonly store: RunStore;
   private activeRuns = new Map<string, ActiveRunContext>();
+  private readonly quotaCache?: LiveQuotaCache;
 
-  constructor(dataDir?: string) {
+  constructor(dataDir?: string, opts?: { quotaCache?: LiveQuotaCache }) {
     this.store = new RunStore(getDefaultDataDir(dataDir));
+    this.quotaCache = opts?.quotaCache;
   }
 
   listRuns(limit = 25): RunSummaryItem[] {
@@ -836,6 +841,30 @@ export class MurderOrchestrator {
     const ctx = this.activeRuns.get(runId);
     if (!ctx) return;
     this.clearIdleCloseTimer(ctx);
+
+    const hadWork =
+      ctx.state.crows.length > 0 || ctx.state.scout.status === "COMPLETED";
+    if (!ctx.options.agyArgs && hadWork && !ctx.state.quota?.after) {
+      this.captureRunQuotaAsync(ctx, "after");
+    }
+    const quotaPromises = [ctx.pendingQuotaBefore, ctx.pendingQuotaAfter].filter(
+      (p): p is Promise<void> => Boolean(p),
+    );
+    if (quotaPromises.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(quotaPromises),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 6_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
     ctx.state.isLive = false;
     this.store.evictRunMemory(runId);
     this.activeRuns.delete(runId);
@@ -1066,12 +1095,43 @@ export class MurderOrchestrator {
   private captureRunQuotaAsync(ctx: ActiveRunContext, phase: "before" | "after"): void {
     // Skip real `agy /usage` shelling when running against custom/mock ACP binaries in tests
     if (ctx.options.agyArgs) return;
-    if (phase === "after" && ctx.state.quota?.after) return;
-    void fetchLiveQuota({ agyCommand: ctx.options.agyCommand }).then((snap) => {
-      if (!snap) return;
-      ctx.state.quota = { ...(ctx.state.quota ?? {}), [phase]: snap };
-      this.store.saveRunState(ctx.state);
-    });
+    if (phase === "before") {
+      if (ctx.state.quota?.before || ctx.pendingQuotaBefore) return;
+      const cached = this.quotaCache?.peek();
+      const cachedAgeMs = cached?.capturedAt ? Date.now() - Date.parse(cached.capturedAt) : Infinity;
+      if (cached && Number.isFinite(cachedAgeMs) && cachedAgeMs < 30_000) {
+        ctx.state.quota = { ...(ctx.state.quota ?? {}), before: cached };
+        this.store.saveRunState(ctx.state);
+        return;
+      }
+      const fetchPromise = this.quotaCache
+        ? this.quotaCache.get(false)
+        : fetchLiveQuota({ agyCommand: ctx.options.agyCommand });
+      ctx.pendingQuotaBefore = fetchPromise
+        .then((snap) => {
+          if (!snap) return;
+          ctx.state.quota = { ...(ctx.state.quota ?? {}), before: snap };
+          this.store.saveRunState(ctx.state);
+        })
+        .finally(() => {
+          ctx.pendingQuotaBefore = undefined;
+        });
+      return;
+    }
+
+    if (ctx.state.quota?.after || ctx.pendingQuotaAfter) return;
+    const fetchPromise = this.quotaCache
+      ? this.quotaCache.get(true)
+      : fetchLiveQuota({ agyCommand: ctx.options.agyCommand });
+    ctx.pendingQuotaAfter = fetchPromise
+      .then((snap) => {
+        if (!snap) return;
+        ctx.state.quota = { ...(ctx.state.quota ?? {}), after: snap };
+        this.store.saveRunState(ctx.state);
+      })
+      .finally(() => {
+        ctx.pendingQuotaAfter = undefined;
+      });
   }
 
   private finalizeRunStatus(state: MurderRunState): void {
