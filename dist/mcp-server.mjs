@@ -28481,7 +28481,7 @@ class AcpClient {
       },
       clientInfo: {
         name: "crowd-control",
-        version: "0.1.0"
+        version: "0.1.1"
       }
     }, 25000);
     this.agentCapabilities = initResult?.agentCapabilities ?? {};
@@ -30305,7 +30305,7 @@ function createCrowdControlMcpServer(options) {
   const orchestrator = new MurderOrchestrator(options?.dataDir, { quotaCache });
   const server = new McpServer({
     name: "crowd-control-acp",
-    version: "0.1.0"
+    version: "0.1.1"
   }, {
     capabilities: {
       tools: {},

@@ -75,7 +75,7 @@ const QUOTA_IDLE_POLL_MS = 60_000;
 const QUOTA_FOCUS_STALE_MS = 25_000;
 const CANCEL_CONFIRM_MS = 4_000;
 
-const app = new App({ name: "Crowd-Control Murder Monitor", version: "0.1.0" }, {});
+const app = new App({ name: "Crowd-Control Murder Monitor", version: "0.1.1" }, {});
 
 function isActiveStatus(status?: MurderRunState["status"]): boolean {
   return (

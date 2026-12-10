@@ -266,7 +266,7 @@ export class AcpClient {
         },
         clientInfo: {
           name: "crowd-control",
-          version: "0.1.0",
+          version: "0.1.1",
         },
       },
       25_000,

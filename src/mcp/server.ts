@@ -153,7 +153,7 @@ export function createCrowdControlMcpServer(options?: {
   const server = new McpServer(
     {
       name: "crowd-control-acp",
-      version: "0.1.0",
+      version: "0.1.1",
     },
     {
       capabilities: {
