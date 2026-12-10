@@ -34,7 +34,10 @@ interface ActiveRunContext {
   options: ManifestOptions;
   activeCrowPromises: Map<string, Promise<void>>;
   scoutAcpSessionId?: string;
+  idleCloseTimer?: ReturnType<typeof setTimeout>;
 }
+
+const IDLE_RUN_CLOSE_TTL_MS = 15 * 60_000; // Auto-close finished idle ACP runs after 15 minutes
 
 function makeRunId(): string {
   const now = new Date();
@@ -96,21 +99,27 @@ export class MurderOrchestrator {
   }
 
   listRuns(limit = 25): RunSummaryItem[] {
-    return this.store.listRuns(limit);
+    return this.store.listRuns(limit, new Set(this.activeRuns.keys()));
   }
 
   getRunState(runId: string): MurderRunState | null {
     const active = this.activeRuns.get(runId);
-    if (active) return active.state;
-    return this.store.loadRunState(runId);
+    if (active) {
+      active.state.isLive = true;
+      return active.state;
+    }
+    const saved = this.store.loadRunState(runId);
+    if (saved) saved.isLive = false;
+    return saved;
   }
 
   getLatestRunState(): MurderRunState | null {
     for (const ctx of Array.from(this.activeRuns.values()).reverse()) {
+      ctx.state.isLive = true;
       return ctx.state;
     }
-    const list = this.store.listRuns(1);
-    return list[0] ? this.store.loadRunState(list[0].runId) : null;
+    const list = this.listRuns(1);
+    return list[0] ? this.getRunState(list[0].runId) : null;
   }
 
   getTranscript(runId: string, sessionId: string): string {
@@ -191,6 +200,7 @@ export class MurderOrchestrator {
       runDir,
       dashboardPath,
       acpLogPath,
+      isLive: true,
     };
 
     const sessionByAcpId = new Map<string, SessionState>();
@@ -270,6 +280,7 @@ export class MurderOrchestrator {
       state.targetReturnDeadlineAt = new Date(nowMs + HOT_CACHE_TARGET_MS).toISOString();
       state.hotCacheCliffAt = new Date(nowMs + HOT_CACHE_CLIFF_MS).toISOString();
       state.status = "SCOUT_READY";
+      this.store.flushRun(runId);
       this.store.saveRunState(state);
       return state;
     } catch (err: unknown) {
@@ -307,6 +318,7 @@ export class MurderOrchestrator {
     if (contracts.length === 0) {
       throw new Error("Murder requires at least one Crow contract.");
     }
+    this.clearIdleCloseTimer(ctx);
 
     const allowOverlap = opts.allowFileOverlap ?? ctx.options.allowFileOverlap ?? false;
     const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
@@ -483,6 +495,7 @@ export class MurderOrchestrator {
       runDir,
       dashboardPath,
       acpLogPath,
+      isLive: true,
     };
 
     const sessionByAcpId = new Map<string, SessionState>();
@@ -633,7 +646,48 @@ export class MurderOrchestrator {
   async cancelCrow(runId: string, taskId?: string): Promise<MurderRunState> {
     const ctx = this.activeRuns.get(runId);
     if (!ctx) {
-      throw new Error(`No active run found for \`${runId}\`.`);
+      const saved = this.store.loadRunState(runId);
+      if (!saved) {
+        throw new Error(`No run found for \`${runId}\`.`);
+      }
+      saved.isLive = false;
+
+      // Reconcile orphaned non-terminal disk runs (e.g. after an MCP server restart)
+      if (taskId) {
+        const crow = saved.crows.find((c) => c.taskId === taskId);
+        if (!crow) throw new Error(`No Crow with taskId \`${taskId}\` in run \`${runId}\`.`);
+        if (!isTerminalStatus(crow.status)) {
+          crow.status = "CANCELLED";
+          crow.completedAt = new Date().toISOString();
+          crow.lastActivity = "Reconciled orphaned Crow (no live ACP session)";
+        }
+        if (saved.crows.length > 0 && saved.crows.every((c) => isTerminalStatus(c.status))) {
+          this.finalizeRunStatus(saved);
+        }
+        this.store.saveRunState(saved, { immediate: true });
+        return saved;
+      }
+
+      if (isTerminalRunStatus(saved.status)) {
+        return saved;
+      }
+
+      const now = new Date().toISOString();
+      if (!isTerminalStatus(saved.scout.status) && saved.scout.status !== "PENDING") {
+        saved.scout.status = "CANCELLED";
+        saved.scout.completedAt = now;
+        saved.scout.lastActivity = "Reconciled orphaned session (no live ACP process)";
+      }
+      for (const crow of saved.crows) {
+        if (!isTerminalStatus(crow.status)) {
+          crow.status = "CANCELLED";
+          crow.completedAt = now;
+          crow.lastActivity = "Reconciled orphaned session (no live ACP process)";
+        }
+      }
+      saved.status = "CANCELLED";
+      this.store.saveRunState(saved, { immediate: true });
+      return saved;
     }
 
     if (taskId) {
@@ -645,28 +699,107 @@ export class MurderOrchestrator {
         crow.completedAt = new Date().toISOString();
         crow.lastActivity = "Cancelled by user";
       }
-    } else {
-      for (const crow of ctx.state.crows) {
-        if (crow.acpSessionId && !isTerminalStatus(crow.status)) {
-          ctx.client.cancel(crow.acpSessionId);
-          crow.status = "CANCELLED";
-          crow.completedAt = new Date().toISOString();
-          crow.lastActivity = "Cancelled by user";
-        }
+      if (ctx.state.crows.length > 0 && ctx.state.crows.every((c) => isTerminalStatus(c.status))) {
+        this.finalizeRunStatus(ctx.state);
       }
-      ctx.state.status = "CANCELLED";
-      await this.closeRun(runId);
+      this.store.flushRun(runId);
+      this.store.saveRunState(ctx.state, { immediate: true });
+      return ctx.state;
     }
 
-    this.store.saveRunState(ctx.state);
-    return ctx.state;
+    let cancelledAny = false;
+    if (
+      ctx.scoutAcpSessionId &&
+      !isTerminalStatus(ctx.state.scout.status) &&
+      ctx.state.scout.status !== "PENDING"
+    ) {
+      ctx.client.cancel(ctx.scoutAcpSessionId);
+      ctx.state.scout.status = "CANCELLED";
+      ctx.state.scout.completedAt = new Date().toISOString();
+      ctx.state.scout.lastActivity = "Cancelled by user";
+      cancelledAny = true;
+    }
+    for (const crow of ctx.state.crows) {
+      if (crow.acpSessionId && !isTerminalStatus(crow.status)) {
+        ctx.client.cancel(crow.acpSessionId);
+        crow.status = "CANCELLED";
+        crow.completedAt = new Date().toISOString();
+        crow.lastActivity = "Cancelled by user";
+        cancelledAny = true;
+      }
+    }
+
+    // Preserve terminal COMPLETED / PARTIAL / FAILED status when called at Phase F teardown
+    if (cancelledAny || !isTerminalRunStatus(ctx.state.status)) {
+      ctx.state.status = "CANCELLED";
+    }
+
+    this.store.flushRun(runId);
+    this.store.saveRunState(ctx.state, { immediate: true });
+    await this.closeRun(runId);
+    return { ...ctx.state, isLive: false };
+  }
+
+  /**
+   * Clean Phase F teardown: closes live ACP subprocesses while preserving terminal
+   * COMPLETED / PARTIAL / FAILED status. Refuses to kill active sessions unless `force: true`.
+   */
+  async closeRunSafe(runId: string, force = false): Promise<MurderRunState> {
+    const ctx = this.activeRuns.get(runId);
+    if (!ctx) {
+      const saved = this.store.loadRunState(runId);
+      if (!saved) throw new Error(`Unknown runId: ${runId}`);
+      saved.isLive = false;
+      if (!isTerminalRunStatus(saved.status) && force) {
+        return this.cancelCrow(runId);
+      }
+      return saved;
+    }
+
+    const hasRunningWork =
+      (!isTerminalStatus(ctx.state.scout.status) && ctx.state.scout.status !== "PENDING") ||
+      ctx.state.crows.some((c) => !isTerminalStatus(c.status));
+
+    if (hasRunningWork) {
+      if (!force) {
+        throw new Error(
+          `Run \`${runId}\` still has active sessions. Wait for completion or pass \`force: true\` (or call \`crowd_control_cancel\`).`,
+        );
+      }
+      return this.cancelCrow(runId);
+    }
+
+    this.store.flushRun(runId);
+    this.store.saveRunState(ctx.state, { immediate: true });
+    await this.closeRun(runId);
+    return { ...ctx.state, isLive: false };
   }
 
   async closeRun(runId: string): Promise<void> {
     const ctx = this.activeRuns.get(runId);
     if (!ctx) return;
+    this.clearIdleCloseTimer(ctx);
+    ctx.state.isLive = false;
+    this.store.evictRunMemory(runId);
     this.activeRuns.delete(runId);
     await ctx.client.close();
+  }
+
+  private scheduleIdleClose(runId: string, ctx: ActiveRunContext): void {
+    this.clearIdleCloseTimer(ctx);
+    ctx.idleCloseTimer = setTimeout(() => {
+      const current = this.activeRuns.get(runId);
+      if (!current || current.activeCrowPromises.size > 0) return;
+      void this.closeRun(runId);
+    }, IDLE_RUN_CLOSE_TTL_MS);
+    ctx.idleCloseTimer.unref?.();
+  }
+
+  private clearIdleCloseTimer(ctx: ActiveRunContext): void {
+    if (ctx.idleCloseTimer) {
+      clearTimeout(ctx.idleCloseTimer);
+      ctx.idleCloseTimer = undefined;
+    }
   }
 
   async closeAll(): Promise<void> {
@@ -759,19 +892,22 @@ export class MurderOrchestrator {
       if (ctx.state.crows.every((c) => isTerminalStatus(c.status))) {
         this.finalizeRunStatus(ctx.state);
         this.captureRunQuotaAsync(ctx, "after");
+        this.scheduleIdleClose(ctx.state.runId, ctx);
       }
-      this.store.saveRunState(ctx.state);
+      this.store.flushRun(ctx.state.runId);
+      this.store.saveRunState(ctx.state, { immediate: true });
     }
   }
 
   private handleSessionUpdate(ctx: ActiveRunContext, evt: AcpSessionUpdateEvent): void {
     const session = ctx.sessionByAcpId.get(evt.sessionId);
-    if (!session) return;
+    if (!session || isTerminalStatus(session.status)) return;
 
     let dirty = false;
+    let needsImmediateSave = false;
 
     if (evt.textDelta) {
-      this.store.appendTranscript(ctx.state.runId, session, evt.textDelta);
+      this.store.appendTranscript(ctx.state.runId, session, evt.textDelta, { immediate: false });
       const latestLine = evt.textDelta
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -846,6 +982,7 @@ export class MurderOrchestrator {
         usage: evt.usage,
       });
       dirty = true;
+      needsImmediateSave = true;
     }
 
     if (evt.contextWindow) {
@@ -855,7 +992,7 @@ export class MurderOrchestrator {
     }
 
     if (dirty) {
-      this.store.saveRunState(ctx.state);
+      this.store.saveRunState(ctx.state, { immediate: needsImmediateSave });
     }
   }
 
@@ -881,6 +1018,15 @@ export class MurderOrchestrator {
       state.status = "PARTIAL";
     }
   }
+}
+
+function isTerminalRunStatus(status: MurderRunState["status"]): boolean {
+  return (
+    status === "COMPLETED" ||
+    status === "PARTIAL" ||
+    status === "FAILED" ||
+    status === "CANCELLED"
+  );
 }
 
 function isTerminalStatus(status: SessionState["status"]): boolean {

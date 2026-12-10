@@ -235,6 +235,8 @@ export interface MurderRunState {
   runDir: string;
   dashboardPath: string;
   acpLogPath: string;
+  /** True when backed by a live in-memory ACP session in this server process; false when loaded from disk */
+  isLive?: boolean;
   error?: string;
 }
 

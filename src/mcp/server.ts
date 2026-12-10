@@ -571,13 +571,13 @@ export function createCrowdControlMcpServer(options?: {
     },
   );
 
-  // 7. Cancel Crow or close run
+  // 7. Cancel Crow or Murder
   server.registerTool(
     "crowd_control_cancel",
     {
       title: "Cancel Crow or Murder",
       description:
-        "Cancel a specific Crow by `taskId`, or cancel the entire Murder and terminate the ACP subprocess when `taskId` is omitted.",
+        "Cancel a specific running Crow by `taskId`, or stop active sessions and close the ACP subprocess when `taskId` is omitted (preserves terminal COMPLETED / PARTIAL / FAILED status and reconciles orphaned runs after restart).",
       inputSchema: {
         runId: z.string(),
         taskId: z.string().optional().describe("Omit to stop the entire Murder and close the ACP process."),
@@ -588,6 +588,31 @@ export function createCrowdControlMcpServer(options?: {
       return {
         content: [{ type: "text", text: summarizeRunForMaster(run) }],
         structuredContent: { run: compactRunForStructuredContent(run) },
+      };
+    },
+  );
+
+  // 8. Clean Phase F teardown (close finished ACP subprocess without conflating with cancel)
+  server.registerTool(
+    "crowd_control_close",
+    {
+      title: "Close Completed Run",
+      description:
+        "Cleanly close the underlying `agy acp` subprocess for a completed/finished run while preserving its terminal status. Prefer this over `crowd_control_cancel` at Phase F teardown.",
+      inputSchema: {
+        runId: z.string().describe("Run ID to close."),
+        force: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Set true to cancel any still-running sessions before closing."),
+      },
+    },
+    async ({ runId, force }) => {
+      const run = await orchestrator.closeRunSafe(runId, force);
+      return {
+        content: [{ type: "text", text: `${summarizeRunForMaster(run)}\nCLOSED: true` }],
+        structuredContent: { closed: true, run: compactRunForStructuredContent(run) },
       };
     },
   );

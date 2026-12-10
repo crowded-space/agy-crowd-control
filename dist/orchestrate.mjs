@@ -1152,14 +1152,38 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  statSync as statSync2,
+  unlinkSync,
   writeFileSync
 } from "node:fs";
 import path3 from "node:path";
+var STREAM_FLUSH_DEBOUNCE_MS = 350;
+var TRANSCRIPT_HEADER_RE = /^# [A-Z]+ — [^\r\n]+\r?\n\r?\n(?:- \*\*[^\r\n]+\r?\n)+\r?\n---\r?\n(?:\r?\n)?/;
+function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (existsSync2(tmpPath))
+        unlinkSync(tmpPath);
+    } catch {}
+    writeFileSync(filePath, content, "utf8");
+  }
+}
+function escapeMdCell(raw) {
+  return raw.replace(/\r?\n/g, " ").replace(/\|/g, "/").trim();
+}
 
 class RunStore {
   dataDir;
   transcripts = new Map;
   workspaceMirrorDirs = new Map;
+  summaryCache = new Map;
+  pendingStateSaves = new Map;
+  pendingTranscriptFlushes = new Map;
   constructor(dataDir) {
     this.dataDir = dataDir;
     mkdirSync(this.runsRoot(), { recursive: true });
@@ -1167,8 +1191,23 @@ class RunStore {
   runsRoot() {
     return path3.join(this.dataDir, "runs");
   }
+  resolveSafeRunDir(runId) {
+    const trimmed = runId.trim();
+    if (!trimmed || trimmed === "." || trimmed === ".." || /[\\/]/.test(trimmed)) {
+      return null;
+    }
+    const root = path3.resolve(this.runsRoot());
+    const resolved = path3.resolve(root, trimmed);
+    if (resolved === root || !resolved.startsWith(`${root}${path3.sep}`)) {
+      return null;
+    }
+    return resolved;
+  }
   initRunDirectory(runId, workspaceDir, mirrorToWorkspace = true) {
-    const runDir = path3.join(this.runsRoot(), runId);
+    const runDir = this.resolveSafeRunDir(runId);
+    if (!runDir) {
+      throw new Error(`Invalid runId: ${runId}`);
+    }
     mkdirSync(runDir, { recursive: true });
     let primaryDashboard = path3.join(runDir, "dashboard.md");
     if (mirrorToWorkspace) {
@@ -1188,21 +1227,53 @@ class RunStore {
   getTranscriptPath(runId, sessionKey) {
     const mirrorDir = this.workspaceMirrorDirs.get(runId);
     const filename = `${safeFilename(sessionKey)}.md`;
-    return path3.join(mirrorDir ?? path3.join(this.runsRoot(), runId), filename);
+    const fallbackDir = this.resolveSafeRunDir(runId) ?? path3.join(this.runsRoot(), safeFilename(runId));
+    return path3.join(mirrorDir ?? fallbackDir, filename);
   }
-  appendTranscript(runId, session, chunk) {
+  appendTranscript(runId, session, chunk, opts) {
     const cacheKey = `${runId}:${session.id}`;
-    const existing = this.transcripts.get(cacheKey) ?? "";
+    let existing = this.transcripts.get(cacheKey);
+    if (existing === undefined) {
+      existing = this.readTranscript(runId, session.id);
+    }
     const next = existing + chunk;
     this.transcripts.set(cacheKey, next);
+    if (opts?.immediate === false) {
+      const pending2 = this.pendingTranscriptFlushes.get(cacheKey);
+      if (pending2) {
+        pending2.session = session;
+        return;
+      }
+      const timer = setTimeout(() => {
+        this.pendingTranscriptFlushes.delete(cacheKey);
+        this.writeTranscriptToDisk(runId, session);
+      }, STREAM_FLUSH_DEBOUNCE_MS);
+      timer.unref?.();
+      this.pendingTranscriptFlushes.set(cacheKey, { runId, session, timer });
+      return;
+    }
+    const pending = this.pendingTranscriptFlushes.get(cacheKey);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingTranscriptFlushes.delete(cacheKey);
+    }
+    this.writeTranscriptToDisk(runId, session);
+  }
+  writeTranscriptToDisk(runId, session) {
+    const runDir = this.resolveSafeRunDir(runId);
+    if (!runDir)
+      return;
+    const cacheKey = `${runId}:${session.id}`;
+    const bodyText = this.transcripts.get(cacheKey) ?? "";
     const filename = `${safeFilename(session.id)}.md`;
-    const body = this.renderTranscriptMarkdown(session, next);
-    const dataPath = path3.join(this.runsRoot(), runId, filename);
-    writeFileSync(dataPath, body, "utf8");
+    const rendered = this.renderTranscriptMarkdown(session, bodyText);
+    try {
+      writeFileSync(path3.join(runDir, filename), rendered, "utf8");
+    } catch {}
     const mirrorDir = this.workspaceMirrorDirs.get(runId);
     if (mirrorDir) {
       try {
-        writeFileSync(path3.join(mirrorDir, filename), body, "utf8");
+        writeFileSync(path3.join(mirrorDir, filename), rendered, "utf8");
       } catch {}
     }
   }
@@ -1211,37 +1282,104 @@ class RunStore {
     const mem = this.transcripts.get(cacheKey);
     if (mem !== undefined)
       return mem;
-    const dataPath = path3.join(this.runsRoot(), runId, `${safeFilename(sessionId)}.md`);
+    const runDir = this.resolveSafeRunDir(runId);
+    if (!runDir)
+      return "";
+    const dataPath = path3.join(runDir, `${safeFilename(sessionId)}.md`);
     if (existsSync2(dataPath)) {
-      return readFileSync(dataPath, "utf8");
+      const raw = readFileSync(dataPath, "utf8");
+      return raw.replace(TRANSCRIPT_HEADER_RE, "");
     }
     return "";
   }
   appendEvent(runId, event) {
+    const runDir = this.resolveSafeRunDir(runId);
+    if (!runDir)
+      return;
     const line = `${JSON.stringify({ ts: new Date().toISOString(), ...event })}
 `;
-    const eventPath = path3.join(this.runsRoot(), runId, "events.jsonl");
+    const eventPath = path3.join(runDir, "events.jsonl");
     try {
       appendFileSync(eventPath, line, "utf8");
     } catch {}
   }
-  saveRunState(state) {
+  saveRunState(state, opts) {
     state.updatedAt = new Date().toISOString();
+    if (opts?.immediate === false) {
+      const existing2 = this.pendingStateSaves.get(state.runId);
+      if (existing2) {
+        existing2.state = state;
+        return;
+      }
+      const timer = setTimeout(() => {
+        const entry = this.pendingStateSaves.get(state.runId);
+        this.pendingStateSaves.delete(state.runId);
+        if (entry) {
+          this.writeRunStateToDisk(entry.state);
+        }
+      }, STREAM_FLUSH_DEBOUNCE_MS);
+      timer.unref?.();
+      this.pendingStateSaves.set(state.runId, { state, timer });
+      return;
+    }
+    const existing = this.pendingStateSaves.get(state.runId);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.pendingStateSaves.delete(state.runId);
+    }
+    this.writeRunStateToDisk(state);
+  }
+  writeRunStateToDisk(state) {
     const statePath = path3.join(state.runDir, "state.json");
-    const json = JSON.stringify(state, null, 2);
-    writeFileSync(statePath, json, "utf8");
+    const { isLive: _ignored, ...persisted } = state;
+    const json = JSON.stringify(persisted, null, 2);
+    writeFileAtomic(statePath, json);
+    try {
+      const st = statSync2(statePath);
+      this.summaryCache.set(state.runId, {
+        mtimeMs: st.mtimeMs,
+        item: buildRunSummaryItem(state)
+      });
+    } catch {}
     const dashboardMd = this.renderDashboardMarkdown(state);
-    writeFileSync(path3.join(state.runDir, "dashboard.md"), dashboardMd, "utf8");
+    writeFileAtomic(path3.join(state.runDir, "dashboard.md"), dashboardMd);
     const mirrorDir = this.workspaceMirrorDirs.get(state.runId);
     if (mirrorDir) {
       try {
-        writeFileSync(path3.join(mirrorDir, "dashboard.md"), dashboardMd, "utf8");
-        writeFileSync(path3.join(mirrorDir, "state.json"), json, "utf8");
+        writeFileAtomic(path3.join(mirrorDir, "dashboard.md"), dashboardMd);
+        writeFileAtomic(path3.join(mirrorDir, "state.json"), json);
       } catch {}
     }
   }
+  flushRun(runId) {
+    for (const [key, entry] of Array.from(this.pendingTranscriptFlushes.entries())) {
+      if (entry.runId === runId) {
+        clearTimeout(entry.timer);
+        this.pendingTranscriptFlushes.delete(key);
+        this.writeTranscriptToDisk(entry.runId, entry.session);
+      }
+    }
+    const pendingState = this.pendingStateSaves.get(runId);
+    if (pendingState) {
+      clearTimeout(pendingState.timer);
+      this.pendingStateSaves.delete(runId);
+      this.writeRunStateToDisk(pendingState.state);
+    }
+  }
+  evictRunMemory(runId) {
+    this.flushRun(runId);
+    const prefix = `${runId}:`;
+    for (const key of Array.from(this.transcripts.keys())) {
+      if (key.startsWith(prefix)) {
+        this.transcripts.delete(key);
+      }
+    }
+  }
   loadRunState(runId) {
-    const statePath = path3.join(this.runsRoot(), runId, "state.json");
+    const runDir = this.resolveSafeRunDir(runId);
+    if (!runDir)
+      return null;
+    const statePath = path3.join(runDir, "state.json");
     if (!existsSync2(statePath))
       return null;
     try {
@@ -1250,35 +1388,48 @@ class RunStore {
       return null;
     }
   }
-  listRuns(limit = 25) {
+  listRuns(limit = 25, activeRunIds) {
     const root = this.runsRoot();
     if (!existsSync2(root))
       return [];
     const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    const presentDirs = new Set(dirs);
+    for (const cachedKey of Array.from(this.summaryCache.keys())) {
+      if (!presentDirs.has(cachedKey)) {
+        this.summaryCache.delete(cachedKey);
+      }
+    }
     const summaries = [];
     for (const dir of dirs) {
-      const state = this.loadRunState(dir);
-      if (!state)
+      const statePath = path3.join(root, dir, "state.json");
+      let mtimeMs;
+      try {
+        mtimeMs = statSync2(statePath).mtimeMs;
+      } catch {
         continue;
-      const hits = state.crows.map((c) => c.telemetry.turn1CacheHitPct).filter((v) => typeof v === "number");
-      const avgHit = hits.length > 0 ? Number((hits.reduce((a, b) => a + b, 0) / hits.length).toFixed(1)) : null;
+      }
+      const cached = this.summaryCache.get(dir);
+      let item = null;
+      if (cached && cached.mtimeMs === mtimeMs) {
+        item = cached.item;
+      } else {
+        const state = this.loadRunState(dir);
+        if (!state)
+          continue;
+        item = buildRunSummaryItem(state);
+        this.summaryCache.set(dir, { mtimeMs, item });
+      }
       summaries.push({
-        runId: state.runId,
-        workspaceDir: state.workspaceDir,
-        profile: state.profile,
-        status: state.status,
-        createdAt: state.createdAt,
-        updatedAt: state.updatedAt,
-        crowCount: state.crows.length,
-        avgTurn1CacheHitPct: avgHit,
-        dashboardPath: state.dashboardPath
+        ...item,
+        isLive: Boolean(activeRunIds?.has(item.runId))
       });
     }
     return summaries.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
   }
   renderTranscriptMarkdown(session, body) {
+    const safeTitle = session.title.replace(/\r?\n/g, " ").trim();
     const header = [
-      `# ${session.role.toUpperCase()} — ${session.title} (\`${session.taskId}\`)`,
+      `# ${session.role.toUpperCase()} — ${safeTitle} (\`${session.taskId}\`)`,
       "",
       `- **Status:** \`${session.status}\``,
       `- **ACP Session:** \`${session.acpSessionId ?? "pending"}\``,
@@ -1287,6 +1438,7 @@ class RunStore {
       `- **Touched Files:** ${session.touchedFiles.length > 0 ? session.touchedFiles.map((f) => `\`${f}\``).join(", ") : "none"}`,
       "",
       "---",
+      "",
       ""
     ].join(`
 `);
@@ -1320,7 +1472,7 @@ class RunStore {
       for (const crow of state.crows) {
         const hit = crow.telemetry.turn1CacheHitPct !== null ? `${crow.telemetry.turn1CacheHitPct.toFixed(1)}%` : "—";
         const tok = `${crow.telemetry.totalInputTokens} / ${crow.telemetry.totalCacheReadTokens} / ${crow.telemetry.totalOutputTokens}`;
-        lines.push(`| \`${crow.taskId}\` | ${crow.title} | \`${crow.status}\` | **${hit}** | ${tok} | ${formatDuration(crow.durationMs)} | ${(crow.lastActivity ?? "—").replace(/\|/g, "/")} |`);
+        lines.push(`| \`${escapeMdCell(crow.taskId)}\` | ${escapeMdCell(crow.title)} | \`${crow.status}\` | **${hit}** | ${tok} | ${formatDuration(crow.durationMs)} | ${escapeMdCell(crow.lastActivity ?? "—")} |`);
       }
     }
     lines.push("", "## Fork Hygiene Checks");
@@ -1331,6 +1483,21 @@ class RunStore {
     return lines.join(`
 `);
   }
+}
+function buildRunSummaryItem(state) {
+  const hits = state.crows.map((c) => c.telemetry.turn1CacheHitPct).filter((v) => typeof v === "number");
+  const avgHit = hits.length > 0 ? Number((hits.reduce((a, b) => a + b, 0) / hits.length).toFixed(1)) : null;
+  return {
+    runId: state.runId,
+    workspaceDir: state.workspaceDir,
+    profile: state.profile,
+    status: state.status,
+    createdAt: state.createdAt,
+    updatedAt: state.updatedAt,
+    crowCount: state.crows.length,
+    avgTurn1CacheHitPct: avgHit,
+    dashboardPath: state.dashboardPath
+  };
 }
 function safeFilename(raw) {
   return raw.replace(/[^a-zA-Z0-9._-]+/g, "_");
@@ -1344,6 +1511,7 @@ function formatDuration(ms) {
 }
 
 // src/core/orchestrator.ts
+var IDLE_RUN_CLOSE_TTL_MS = 15 * 60000;
 function makeRunId() {
   const now = new Date;
   const stamp = [
@@ -1390,20 +1558,26 @@ class MurderOrchestrator {
     this.store = new RunStore(getDefaultDataDir(dataDir));
   }
   listRuns(limit = 25) {
-    return this.store.listRuns(limit);
+    return this.store.listRuns(limit, new Set(this.activeRuns.keys()));
   }
   getRunState(runId) {
     const active = this.activeRuns.get(runId);
-    if (active)
+    if (active) {
+      active.state.isLive = true;
       return active.state;
-    return this.store.loadRunState(runId);
+    }
+    const saved = this.store.loadRunState(runId);
+    if (saved)
+      saved.isLive = false;
+    return saved;
   }
   getLatestRunState() {
     for (const ctx of Array.from(this.activeRuns.values()).reverse()) {
+      ctx.state.isLive = true;
       return ctx.state;
     }
-    const list = this.store.listRuns(1);
-    return list[0] ? this.store.loadRunState(list[0].runId) : null;
+    const list = this.listRuns(1);
+    return list[0] ? this.getRunState(list[0].runId) : null;
   }
   getTranscript(runId, sessionId) {
     return this.store.readTranscript(runId, sessionId);
@@ -1466,7 +1640,8 @@ Then authenticate with \`agy acp --login\`.`);
       crows: [],
       runDir,
       dashboardPath,
-      acpLogPath
+      acpLogPath,
+      isLive: true
     };
     const sessionByAcpId = new Map;
     const ctx = {
@@ -1532,6 +1707,7 @@ Then authenticate with \`agy acp --login\`.`);
       state.targetReturnDeadlineAt = new Date(nowMs + HOT_CACHE_TARGET_MS).toISOString();
       state.hotCacheCliffAt = new Date(nowMs + HOT_CACHE_CLIFF_MS).toISOString();
       state.status = "SCOUT_READY";
+      this.store.flushRun(runId);
       this.store.saveRunState(state);
       return state;
     } catch (err) {
@@ -1558,6 +1734,7 @@ Then authenticate with \`agy acp --login\`.`);
     if (contracts.length === 0) {
       throw new Error("Murder requires at least one Crow contract.");
     }
+    this.clearIdleCloseTimer(ctx);
     const allowOverlap = opts.allowFileOverlap ?? ctx.options.allowFileOverlap ?? false;
     const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
     ctx.state.hygieneChecks.push(overlapCheck);
@@ -1682,7 +1859,8 @@ Then authenticate with \`agy acp --login\`.`);
       crows: [],
       runDir,
       dashboardPath,
-      acpLogPath
+      acpLogPath,
+      isLive: true
     };
     const sessionByAcpId = new Map;
     const ctx = {
@@ -1811,7 +1989,45 @@ Then authenticate with \`agy acp --login\`.`);
   async cancelCrow(runId, taskId) {
     const ctx = this.activeRuns.get(runId);
     if (!ctx) {
-      throw new Error(`No active run found for \`${runId}\`.`);
+      const saved = this.store.loadRunState(runId);
+      if (!saved) {
+        throw new Error(`No run found for \`${runId}\`.`);
+      }
+      saved.isLive = false;
+      if (taskId) {
+        const crow = saved.crows.find((c) => c.taskId === taskId);
+        if (!crow)
+          throw new Error(`No Crow with taskId \`${taskId}\` in run \`${runId}\`.`);
+        if (!isTerminalStatus(crow.status)) {
+          crow.status = "CANCELLED";
+          crow.completedAt = new Date().toISOString();
+          crow.lastActivity = "Reconciled orphaned Crow (no live ACP session)";
+        }
+        if (saved.crows.length > 0 && saved.crows.every((c) => isTerminalStatus(c.status))) {
+          this.finalizeRunStatus(saved);
+        }
+        this.store.saveRunState(saved, { immediate: true });
+        return saved;
+      }
+      if (isTerminalRunStatus(saved.status)) {
+        return saved;
+      }
+      const now = new Date().toISOString();
+      if (!isTerminalStatus(saved.scout.status) && saved.scout.status !== "PENDING") {
+        saved.scout.status = "CANCELLED";
+        saved.scout.completedAt = now;
+        saved.scout.lastActivity = "Reconciled orphaned session (no live ACP process)";
+      }
+      for (const crow of saved.crows) {
+        if (!isTerminalStatus(crow.status)) {
+          crow.status = "CANCELLED";
+          crow.completedAt = now;
+          crow.lastActivity = "Reconciled orphaned session (no live ACP process)";
+        }
+      }
+      saved.status = "CANCELLED";
+      this.store.saveRunState(saved, { immediate: true });
+      return saved;
     }
     if (taskId) {
       const crow = ctx.state.crows.find((c) => c.taskId === taskId);
@@ -1823,27 +2039,87 @@ Then authenticate with \`agy acp --login\`.`);
         crow.completedAt = new Date().toISOString();
         crow.lastActivity = "Cancelled by user";
       }
-    } else {
-      for (const crow of ctx.state.crows) {
-        if (crow.acpSessionId && !isTerminalStatus(crow.status)) {
-          ctx.client.cancel(crow.acpSessionId);
-          crow.status = "CANCELLED";
-          crow.completedAt = new Date().toISOString();
-          crow.lastActivity = "Cancelled by user";
-        }
+      if (ctx.state.crows.length > 0 && ctx.state.crows.every((c) => isTerminalStatus(c.status))) {
+        this.finalizeRunStatus(ctx.state);
       }
-      ctx.state.status = "CANCELLED";
-      await this.closeRun(runId);
+      this.store.flushRun(runId);
+      this.store.saveRunState(ctx.state, { immediate: true });
+      return ctx.state;
     }
-    this.store.saveRunState(ctx.state);
-    return ctx.state;
+    let cancelledAny = false;
+    if (ctx.scoutAcpSessionId && !isTerminalStatus(ctx.state.scout.status) && ctx.state.scout.status !== "PENDING") {
+      ctx.client.cancel(ctx.scoutAcpSessionId);
+      ctx.state.scout.status = "CANCELLED";
+      ctx.state.scout.completedAt = new Date().toISOString();
+      ctx.state.scout.lastActivity = "Cancelled by user";
+      cancelledAny = true;
+    }
+    for (const crow of ctx.state.crows) {
+      if (crow.acpSessionId && !isTerminalStatus(crow.status)) {
+        ctx.client.cancel(crow.acpSessionId);
+        crow.status = "CANCELLED";
+        crow.completedAt = new Date().toISOString();
+        crow.lastActivity = "Cancelled by user";
+        cancelledAny = true;
+      }
+    }
+    if (cancelledAny || !isTerminalRunStatus(ctx.state.status)) {
+      ctx.state.status = "CANCELLED";
+    }
+    this.store.flushRun(runId);
+    this.store.saveRunState(ctx.state, { immediate: true });
+    await this.closeRun(runId);
+    return { ...ctx.state, isLive: false };
+  }
+  async closeRunSafe(runId, force = false) {
+    const ctx = this.activeRuns.get(runId);
+    if (!ctx) {
+      const saved = this.store.loadRunState(runId);
+      if (!saved)
+        throw new Error(`Unknown runId: ${runId}`);
+      saved.isLive = false;
+      if (!isTerminalRunStatus(saved.status) && force) {
+        return this.cancelCrow(runId);
+      }
+      return saved;
+    }
+    const hasRunningWork = !isTerminalStatus(ctx.state.scout.status) && ctx.state.scout.status !== "PENDING" || ctx.state.crows.some((c) => !isTerminalStatus(c.status));
+    if (hasRunningWork) {
+      if (!force) {
+        throw new Error(`Run \`${runId}\` still has active sessions. Wait for completion or pass \`force: true\` (or call \`crowd_control_cancel\`).`);
+      }
+      return this.cancelCrow(runId);
+    }
+    this.store.flushRun(runId);
+    this.store.saveRunState(ctx.state, { immediate: true });
+    await this.closeRun(runId);
+    return { ...ctx.state, isLive: false };
   }
   async closeRun(runId) {
     const ctx = this.activeRuns.get(runId);
     if (!ctx)
       return;
+    this.clearIdleCloseTimer(ctx);
+    ctx.state.isLive = false;
+    this.store.evictRunMemory(runId);
     this.activeRuns.delete(runId);
     await ctx.client.close();
+  }
+  scheduleIdleClose(runId, ctx) {
+    this.clearIdleCloseTimer(ctx);
+    ctx.idleCloseTimer = setTimeout(() => {
+      const current = this.activeRuns.get(runId);
+      if (!current || current.activeCrowPromises.size > 0)
+        return;
+      this.closeRun(runId);
+    }, IDLE_RUN_CLOSE_TTL_MS);
+    ctx.idleCloseTimer.unref?.();
+  }
+  clearIdleCloseTimer(ctx) {
+    if (ctx.idleCloseTimer) {
+      clearTimeout(ctx.idleCloseTimer);
+      ctx.idleCloseTimer = undefined;
+    }
   }
   async closeAll() {
     for (const runId of Array.from(this.activeRuns.keys())) {
@@ -1912,17 +2188,20 @@ Then authenticate with \`agy acp --login\`.`);
       if (ctx.state.crows.every((c) => isTerminalStatus(c.status))) {
         this.finalizeRunStatus(ctx.state);
         this.captureRunQuotaAsync(ctx, "after");
+        this.scheduleIdleClose(ctx.state.runId, ctx);
       }
-      this.store.saveRunState(ctx.state);
+      this.store.flushRun(ctx.state.runId);
+      this.store.saveRunState(ctx.state, { immediate: true });
     }
   }
   handleSessionUpdate(ctx, evt) {
     const session = ctx.sessionByAcpId.get(evt.sessionId);
-    if (!session)
+    if (!session || isTerminalStatus(session.status))
       return;
     let dirty = false;
+    let needsImmediateSave = false;
     if (evt.textDelta) {
-      this.store.appendTranscript(ctx.state.runId, session, evt.textDelta);
+      this.store.appendTranscript(ctx.state.runId, session, evt.textDelta, { immediate: false });
       const latestLine = evt.textDelta.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop();
       if (latestLine) {
         session.previewLine = latestLine.slice(0, 120);
@@ -1992,6 +2271,7 @@ Then authenticate with \`agy acp --login\`.`);
         usage: evt.usage
       });
       dirty = true;
+      needsImmediateSave = true;
     }
     if (evt.contextWindow) {
       session.telemetry.contextUsedTokens = evt.contextWindow.used;
@@ -1999,7 +2279,7 @@ Then authenticate with \`agy acp --login\`.`);
       dirty = true;
     }
     if (dirty) {
-      this.store.saveRunState(ctx.state);
+      this.store.saveRunState(ctx.state, { immediate: needsImmediateSave });
     }
   }
   captureRunQuotaAsync(ctx, phase) {
@@ -2026,6 +2306,9 @@ Then authenticate with \`agy acp --login\`.`);
       state.status = "PARTIAL";
     }
   }
+}
+function isTerminalRunStatus(status) {
+  return status === "COMPLETED" || status === "PARTIAL" || status === "FAILED" || status === "CANCELLED";
 }
 function isTerminalStatus(status) {
   return status === "COMPLETED" || status === "SKIPPED" || status === "BLOCKED" || status === "FAILED" || status === "PARTIAL" || status === "CANCELLED";

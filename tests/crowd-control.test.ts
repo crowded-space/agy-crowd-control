@@ -1,6 +1,6 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 setDefaultTimeout(15_000);
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -15,6 +15,8 @@ import {
   parseProfileSpec,
 } from "../src/core/hygiene.js";
 import { MurderOrchestrator } from "../src/core/orchestrator.js";
+import { RunStore } from "../src/core/run-store.js";
+import { createEmptyTelemetry } from "../src/core/types.js";
 import { parseAgyUsageOutput } from "../src/core/quota.js";
 import { createCrowdControlMcpServer, MONITOR_URI } from "../src/mcp/server.js";
 import {
@@ -553,12 +555,123 @@ describe("MCP-to-ACP Server, Murder Monitor MCP App & Recursion Guard", () => {
       expect(coldStructured.run.crows).toHaveLength(2);
       expect(coldStructured.run.crows[0].telemetry.turn1CacheHitPct).toBe(0);
 
+      // 7. Clean Phase F teardown via `crowd_control_close` preserves COMPLETED and marks isLive=false
+      expect(orchestrator.getRunState(runId)?.isLive).toBe(true);
+      const closeRes = await client.callTool({
+        name: "crowd_control_close",
+        arguments: { runId },
+      });
+      expect(closeRes.isError).toBeFalsy();
+      const closeData = closeRes.structuredContent as { closed: boolean; run: { status: string; isLive: boolean } };
+      expect(closeData.closed).toBe(true);
+      expect(closeData.run.status).toBe("COMPLETED");
+      expect(closeData.run.isLive).toBe(false);
+      expect(orchestrator.getRunState(runId)?.isLive).toBe(false);
+
+      // Idempotent teardown via `crowd_control_cancel` on an already-closed COMPLETED run preserves COMPLETED
+      const cancelAfterClose = await client.callTool({
+        name: "crowd_control_cancel",
+        arguments: { runId },
+      });
+      expect(cancelAfterClose.isError).toBeFalsy();
+      expect((cancelAfterClose.structuredContent as { run: { status: string } }).run.status).toBe("COMPLETED");
+
       await orchestrator.closeAll();
       await client.close();
       await server.close();
     } finally {
       rmSync(tmpData, { recursive: true, force: true });
       rmSync(tmpWork, { recursive: true, force: true });
+    }
+  });
+
+  test("reconciles orphaned non-terminal runs from disk and hardens RunStore against path traversal & transcript reload drift", async () => {
+    const tmpData = makeTempDir("cc-orphan-");
+    try {
+      const store = new RunStore(tmpData);
+      const runId = "murder-20261211-020000-dead";
+      const { runDir, dashboardPath, acpLogPath } = store.initRunDirectory(runId, tmpData, false);
+      const orphanState = {
+        runId,
+        executionMode: "direct-cold" as const,
+        workspaceDir: tmpData,
+        profile: "Hydrogen;High",
+        createdAt: "2026-12-11T02:00:00Z",
+        updatedAt: "2026-12-11T02:01:00Z",
+        status: "MURDER_RUNNING" as const,
+        hygieneChecks: [],
+        scout: {
+          id: "scout",
+          role: "scout" as const,
+          taskId: "SCOUT",
+          title: "Scout",
+          status: "SKIPPED" as const,
+          ownedFiles: [],
+          touchedFiles: [],
+          toolCalls: [],
+          telemetry: createEmptyTelemetry(),
+        },
+        crows: [
+          {
+            id: "CROW-01",
+            role: "crow" as const,
+            taskId: "CROW-01",
+            title: "Pipe | Title\nLine2",
+            status: "RUNNING" as const,
+            ownedFiles: ["src/a.ts"],
+            touchedFiles: [],
+            toolCalls: [],
+            telemetry: createEmptyTelemetry(),
+            lastActivity: "Step 1\nStep | 2",
+          },
+        ],
+        runDir,
+        dashboardPath,
+        acpLogPath,
+      };
+      store.saveRunState(orphanState, { immediate: true });
+      store.appendTranscript(runId, orphanState.crows[0], "First chunk\n", { immediate: true });
+
+      // Dashboard table cells must escape pipes & newlines
+      const dashMd = readFileSync(dashboardPath, "utf8");
+      expect(dashMd).toContain("Pipe / Title Line2");
+      expect(dashMd).toContain("Step 1 Step / 2");
+
+      // Path traversal must be rejected
+      expect(store.loadRunState("../escape")).toBeNull();
+      expect(store.readTranscript("../escape", "CROW-01")).toBe("");
+
+      // Fresh RunStore reloading from disk strips header & preserves prior text on append
+      const store2 = new RunStore(tmpData);
+      expect(store2.readTranscript(runId, "CROW-01")).toBe("First chunk\n");
+      store2.appendTranscript(runId, orphanState.crows[0], "Second chunk", { immediate: true });
+      expect(store2.readTranscript(runId, "CROW-01")).toBe("First chunk\nSecond chunk");
+
+      // Fresh orchestrator (simulating server restart): orphaned run has isLive=false and cancelCrow reconciles it
+      const orch = new MurderOrchestrator(tmpData);
+      const loaded = orch.getRunState(runId);
+      expect(loaded?.status).toBe("MURDER_RUNNING");
+      expect(loaded?.isLive).toBe(false);
+
+      const list1 = orch.listRuns(10);
+      expect(list1).toHaveLength(1);
+      expect(list1[0].isLive).toBe(false);
+
+      const reconciled = await orch.cancelCrow(runId);
+      expect(reconciled.status).toBe("CANCELLED");
+      expect(reconciled.crows[0].status).toBe("CANCELLED");
+      expect(reconciled.isLive).toBe(false);
+      expect(orch.getRunState(runId)?.status).toBe("CANCELLED");
+
+      // Cached listRuns reflects updated mtime immediately
+      const list2 = orch.listRuns(10);
+      expect(list2[0].status).toBe("CANCELLED");
+      // Guard against unused import warning
+      mkdirSync(path.join(tmpData, "empty-dir"), { recursive: true });
+      writeFileSync(path.join(tmpData, "empty-dir", "keep.txt"), "ok", "utf8");
+      expect(orch.listRuns(10)).toHaveLength(1);
+    } finally {
+      rmSync(tmpData, { recursive: true, force: true });
     }
   });
 });
