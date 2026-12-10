@@ -1,5 +1,6 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
+import { isWindowsShellShim } from "./env.js";
 import { parseProfileSpec } from "./hygiene.js";
 import type { ProfileSpec } from "./types.js";
 
@@ -215,9 +216,15 @@ export class AcpClient {
       cwd: this.options.cwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      shell: isWindowsShellShim(this.options.command),
       windowsHide: true,
     });
     this.child = child;
+
+    // Prevent unhandled EPIPE error events if child terminates mid-write
+    child.stdin.on("error", () => {
+      // Handled via exit/error lifecycle listeners
+    });
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
@@ -268,14 +275,6 @@ export class AcpClient {
     this.agentInfo = (initResult?.agentInfo as Record<string, unknown>) ?? {};
   }
 
-  supportsFork(): boolean {
-    const sc = this.agentCapabilities.sessionCapabilities as Record<string, unknown> | undefined;
-    if (sc && "fork" in sc && sc.fork !== false && sc.fork !== null) return true;
-    if (this.agentCapabilities.fork === true) return true;
-    // Many ACP servers advertise fork inside nested capabilities or support it when version >= 1.5.23
-    return true;
-  }
-
   async newSession(cwd: string): Promise<AcpSessionInfo> {
     const res = (await this.request(
       "session/new",
@@ -304,14 +303,18 @@ export class AcpClient {
   /**
    * Resolves a user profile like "Hydrogen;High" / "Hydrogen;Medium" / "Hydrogen;xHigh"
    * against the live ACP session's advertised configOptions / models, and locks it in.
+   * Supports both combined model+effort slugs (e.g. `gemini-4-hydrogen-high`) and split
+   * model + thinking_level configs. Fails fast instead of silently falling back to an
+   * unrelated default model.
    */
   async applyProfile(
     session: AcpSessionInfo,
     profileSpec: ProfileSpec,
-  ): Promise<{ resolvedModelId?: string; resolvedThinkingLevel?: string }> {
+  ): Promise<{ resolvedModelId?: string; resolvedThinkingLevel?: string; warning?: string }> {
     const parsed = parseProfileSpec(profileSpec.profile);
     let resolvedModelId = session.models?.currentModelId;
     let resolvedThinkingLevel: string | undefined;
+    let warning: string | undefined;
 
     let configOptions = session.configOptions ?? [];
 
@@ -323,49 +326,106 @@ export class AcpClient {
         (opt.name ?? "").toLowerCase() === "model",
     );
 
+    const isXHighRequest = parsed.thinkingAliases.some((a) =>
+      ["xhigh", "extra", "extra_high"].includes(a.toLowerCase()),
+    );
+
+    const buildCombinedQueries = (aliases: string[]): string[] =>
+      aliases.flatMap((alias) => {
+        const a = alias.toLowerCase();
+        return [
+          `gemini-4-${parsed.modelQuery}-${a}`,
+          `${parsed.modelQuery}-${a}`,
+          `${parsed.modelQuery} (${a})`,
+        ];
+      });
+
+    const combinedModelQueries = buildCombinedQueries(parsed.thinkingAliases);
+    const effortSuffixRe = /(?:^|[-_\s(])(low|medium|high|xhigh|extra|extra_high)(?:\)|$)/i;
+
+    const pickModelOption = <T extends { value: string; name?: string }>(
+      options: T[],
+      matchFn: (opts: T[], queries: string[]) => T | undefined,
+    ): T | undefined => {
+      if (profileSpec.rawModelId) {
+        return matchFn(options, [profileSpec.rawModelId]);
+      }
+
+      // (a) Try exact/combined model+effort slug first (e.g. `gemini-4-hydrogen-high`)
+      const combined = matchFn(options, combinedModelQueries);
+      if (combined) return combined;
+
+      // (b) Prefer a bare/split model option (no effort suffix) so thinking_level handles effort
+      const bareCandidates = options.filter((o) => !effortSuffixRe.test(o.value));
+      const bareMatch = matchFn(bareCandidates, [parsed.modelQuery]);
+      if (bareMatch) return bareMatch;
+
+      // (c) On combined-slug servers where xHigh is not advertised, downgrade cleanly to High
+      //     (never silently match the first medium option!) and emit a Law #1 warning.
+      if (isXHighRequest) {
+        const highFallback = matchFn(options, buildCombinedQueries(["high"]));
+        if (highFallback) {
+          warning = `Requested profile \`${profileSpec.profile}\` has no xHigh slug advertised; resolved to \`${highFallback.value}\`.`;
+          return highFallback;
+        }
+      }
+
+      // (d) Only match bare substring if NO effort suffix was explicitly requested
+      if (!profileSpec.profile.includes(";")) {
+        return matchFn(options, [parsed.modelQuery]);
+      }
+
+      return undefined;
+    };
+
     if (modelConfig && modelConfig.options && modelConfig.options.length > 0) {
-      const target = this.matchOption(
-        modelConfig.options,
-        profileSpec.rawModelId ? [profileSpec.rawModelId] : [parsed.modelQuery],
-      );
-      if (target) {
-        if (modelConfig.currentValue !== target.value) {
-          const setRes = (await this.request(
-            "session/set_config_option",
-            {
-              sessionId: session.sessionId,
-              configId: modelConfig.id,
-              value: target.value,
-            },
-            15_000,
-          )) as { configOptions?: AcpConfigOption[] } | undefined;
-          // Refresh configOptions from server response because switching models can reset thought_level!
-          if (Array.isArray(setRes?.configOptions)) {
-            configOptions = setRes.configOptions;
-          }
-        }
-        resolvedModelId = target.value;
-      } else {
-        resolvedModelId = modelConfig.currentValue;
+      const target = pickModelOption(modelConfig.options, (opts, qs) => this.matchOption(opts, qs));
+      if (!target) {
+        const advertised = modelConfig.options.map((o) => o.value).join(", ");
+        throw new Error(
+          `Requested profile \`${profileSpec.profile}\`${profileSpec.rawModelId ? ` (rawModelId=${profileSpec.rawModelId})` : ""} did not match any advertised ACP model. Available: ${advertised}`,
+        );
       }
+      if (modelConfig.currentValue !== target.value) {
+        const setRes = (await this.request(
+          "session/set_config_option",
+          {
+            sessionId: session.sessionId,
+            configId: modelConfig.id,
+            value: target.value,
+          },
+          15_000,
+        )) as { configOptions?: AcpConfigOption[] } | undefined;
+        // Refresh configOptions from server response because switching models can reset thought_level!
+        if (Array.isArray(setRes?.configOptions)) {
+          configOptions = setRes.configOptions;
+        }
+      }
+      resolvedModelId = target.value;
     } else if (session.models?.availableModels?.length) {
-      const target = this.matchModel(
-        session.models.availableModels,
-        profileSpec.rawModelId ?? parsed.modelQuery,
-      );
-      if (target) {
-        if (session.models.currentModelId !== target.modelId) {
-          await this.request(
-            "session/set_model",
-            {
-              sessionId: session.sessionId,
-              modelId: target.modelId,
-            },
-            15_000,
-          );
-        }
-        resolvedModelId = target.modelId;
+      const adapted = session.models.availableModels.map((m) => ({
+        value: m.modelId,
+        name: m.name,
+        raw: m,
+      }));
+      const target = pickModelOption(adapted, (opts, qs) => this.matchOption(opts, qs))?.raw;
+      if (!target) {
+        const advertised = session.models.availableModels.map((m) => m.modelId).join(", ");
+        throw new Error(
+          `Requested profile \`${profileSpec.profile}\`${profileSpec.rawModelId ? ` (rawModelId=${profileSpec.rawModelId})` : ""} did not match any advertised ACP model. Available: ${advertised}`,
+        );
       }
+      if (session.models.currentModelId !== target.modelId) {
+        await this.request(
+          "session/set_model",
+          {
+            sessionId: session.sessionId,
+            modelId: target.modelId,
+          },
+          15_000,
+        );
+      }
+      resolvedModelId = target.modelId;
     }
 
     // 2. Resolve Thinking Level / Effort via refreshed configOptions
@@ -381,28 +441,36 @@ export class AcpClient {
       const candidates = profileSpec.rawThinkingLevel
         ? [profileSpec.rawThinkingLevel]
         : parsed.thinkingAliases;
-      const target = this.matchOption(thinkingConfig.options, candidates);
-      if (target) {
-        if (thinkingConfig.currentValue !== target.value) {
-          await this.request(
-            "session/set_config_option",
-            {
-              sessionId: session.sessionId,
-              configId: thinkingConfig.id,
-              value: target.value,
-            },
-            15_000,
-          );
+      let target = this.matchOption(thinkingConfig.options, candidates);
+      if (!target && !profileSpec.rawThinkingLevel && isXHighRequest) {
+        target = this.matchOption(thinkingConfig.options, ["high", "High"]);
+        if (target) {
+          warning = `Requested profile \`${profileSpec.profile}\` has no xHigh thinking level; resolved to \`${target.value}\`.`;
         }
-        resolvedThinkingLevel = target.value;
-      } else {
-        resolvedThinkingLevel = thinkingConfig.currentValue;
       }
+      if (!target) {
+        const advertised = thinkingConfig.options.map((o) => o.value).join(", ");
+        throw new Error(
+          `Requested thinking level for \`${profileSpec.profile}\` did not match any advertised ACP option. Available: ${advertised}`,
+        );
+      }
+      if (thinkingConfig.currentValue !== target.value) {
+        await this.request(
+          "session/set_config_option",
+          {
+            sessionId: session.sessionId,
+            configId: thinkingConfig.id,
+            value: target.value,
+          },
+          15_000,
+        );
+      }
+      resolvedThinkingLevel = target.value;
     } else if (profileSpec.rawThinkingLevel) {
       resolvedThinkingLevel = profileSpec.rawThinkingLevel;
     }
 
-    return { resolvedModelId, resolvedThinkingLevel };
+    return { resolvedModelId, resolvedThinkingLevel, ...(warning ? { warning } : {}) };
   }
 
   async prompt(
@@ -467,13 +535,31 @@ export class AcpClient {
     } catch {
       // ignore
     }
+
+    if (process.platform === "win32" && child.pid && child.exitCode === null && child.signalCode === null) {
+      const killTreeTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null && child.pid) {
+          execFile(
+            "taskkill",
+            ["/PID", String(child.pid), "/T", "/F"],
+            { windowsHide: true, timeout: 4000 },
+            () => {
+              // ignore cleanup errors if already exited
+            },
+          );
+        }
+      }, 300);
+      killTreeTimer.unref?.();
+      child.once("exit", () => clearTimeout(killTreeTimer));
+    }
+
     await waitExit;
   }
 
-  private matchOption(
-    options: AcpConfigOptionValue[],
+  private matchOption<T extends { value: string; name?: string }>(
+    options: T[],
     queries: string[],
-  ): AcpConfigOptionValue | undefined {
+  ): T | undefined {
     const loweredQueries = queries.map((q) => q.toLowerCase());
     // Exact value or name match first
     for (const q of loweredQueries) {
@@ -492,14 +578,6 @@ export class AcpClient {
       if (partial) return partial;
     }
     return undefined;
-  }
-
-  private matchModel(models: AcpModelEntry[], query: string): AcpModelEntry | undefined {
-    const q = query.toLowerCase();
-    return (
-      models.find((m) => m.modelId.toLowerCase() === q || (m.name ?? "").toLowerCase() === q) ??
-      models.find((m) => m.modelId.toLowerCase().includes(q) || (m.name ?? "").toLowerCase().includes(q))
-    );
   }
 
   private request(
@@ -532,8 +610,12 @@ export class AcpClient {
   }
 
   private writeLine(payload: unknown): void {
-    if (!this.child || this.closed) return;
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    if (!this.child || this.closed || this.child.stdin.destroyed || !this.child.stdin.writable) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // Child exited mid-write; pending requests will reject via exit handler
+    }
   }
 
   private handleStdoutLine(line: string): void {

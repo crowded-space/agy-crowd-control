@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { findAgyBinary } from "./env.js";
+import { findAgyBinary, isWindowsShellShim } from "./env.js";
 import type { QuotaBucket, QuotaSnapshot } from "./types.js";
 
 interface RawUsageBucket {
@@ -87,7 +87,7 @@ export async function fetchLiveQuota(options?: {
   const agyBin = options?.agyCommand ?? findAgyBinary();
   if (!agyBin) return null;
 
-  const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(agyBin);
+  const useShell = isWindowsShellShim(agyBin);
   const timeoutMs = options?.timeoutMs ?? 15_000;
 
   return new Promise((resolve) => {

@@ -213,7 +213,7 @@ export class MurderOrchestrator {
         if (targetSession?.role === "scout") {
           const toolCall = (params.toolCall as Record<string, unknown>) ?? {};
           const kind = String(toolCall.kind ?? "").toLowerCase();
-          if (kind === "edit" || kind === "delete" || kind === "write") {
+          if (kind === "edit" || kind === "delete" || kind === "write" || kind === "execute") {
             return "deny";
           }
         }
@@ -238,6 +238,15 @@ export class MurderOrchestrator {
       const resolved = await client.applyProfile(sessionInfo, profileSpec);
       state.resolvedModelId = resolved.resolvedModelId;
       state.resolvedThinkingLevel = resolved.resolvedThinkingLevel;
+      if (resolved.warning) {
+        state.hygieneChecks.push({
+          law: 1,
+          name: "Profile Fallback",
+          passed: false,
+          severity: "warn",
+          detail: resolved.warning,
+        });
+      }
       scoutState.lastActivity = `Warming KV cache (${profileSpec.profile})...`;
       this.store.saveRunState(state);
 
@@ -529,6 +538,18 @@ export class MurderOrchestrator {
         const resolved = await client.applyProfile(sess, profileSpec);
         if (!state.resolvedModelId) state.resolvedModelId = resolved.resolvedModelId;
         if (!state.resolvedThinkingLevel) state.resolvedThinkingLevel = resolved.resolvedThinkingLevel;
+        if (
+          resolved.warning &&
+          !state.hygieneChecks.some((h) => h.name === "Profile Fallback" && h.detail === resolved.warning)
+        ) {
+          state.hygieneChecks.push({
+            law: 1,
+            name: "Profile Fallback",
+            passed: false,
+            severity: "warn",
+            detail: resolved.warning,
+          });
+        }
 
         coldSessions.push({ crow: crowState, contract });
       }

@@ -27704,10 +27704,15 @@ function N3(Z, $, J, X, V) {
 
 // src/core/env.ts
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var MIN_AGY_VERSION = "1.5.23";
+var cachedAgyKey = null;
+var cachedAgyPath = null;
+function isWindowsShellShim(bin) {
+  return process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+}
 function parseSemver(raw) {
   const match = raw.match(/(\d+)\.(\d+)\.(\d+)/);
   if (!match)
@@ -27733,44 +27738,86 @@ function getInstallCommand(platform = process.platform) {
   }
   return "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 }
-function tryWhich(cmd) {
+function isRunnableFile(filePath) {
   try {
-    const tool = process.platform === "win32" ? "where" : "which";
-    const out = execFileSync(tool, [cmd], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 4000
-    }).trim();
-    const lines = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    if (process.platform === "win32" && lines.length > 1) {
-      const exe = lines.find((l) => /\.exe$/i.test(l));
-      if (exe)
-        return exe;
-      const cmdShim = lines.find((l) => /\.(cmd|bat)$/i.test(l));
-      if (cmdShim)
-        return cmdShim;
+    const st = statSync(filePath);
+    if (!st.isFile())
+      return false;
+    if (process.platform !== "win32") {
+      accessSync(filePath, constants.X_OK);
     }
-    return lines[0] ?? null;
+    return true;
   } catch {
-    return null;
+    return false;
   }
+}
+function resolveCommandOnPath(cmd) {
+  const trimmed = cmd.trim();
+  if (!trimmed)
+    return null;
+  if (path.isAbsolute(trimmed) || trimmed.includes("/") || trimmed.includes("\\")) {
+    return isRunnableFile(trimmed) ? trimmed : null;
+  }
+  const rawPath = process.env.PATH ?? process.env.Path ?? "";
+  const dirs = rawPath.split(path.delimiter).map((d2) => d2.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+  if (process.platform === "win32") {
+    const hasExt = Boolean(path.extname(trimmed));
+    const pathextRaw = (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").map((e) => e.trim().toLowerCase()).filter((e) => e.startsWith("."));
+    const prioritizedExts = Array.from(new Set([".exe", ".cmd", ".bat", ".com", ...pathextRaw]));
+    let shimFallback = null;
+    for (const dir of dirs) {
+      if (hasExt) {
+        const direct = path.join(dir, trimmed);
+        if (isRunnableFile(direct))
+          return direct;
+        continue;
+      }
+      for (const ext of prioritizedExts) {
+        const candidate = path.join(dir, `${trimmed}${ext}`);
+        if (!isRunnableFile(candidate))
+          continue;
+        if (ext === ".exe" || ext === ".com") {
+          return candidate;
+        }
+        if (!shimFallback) {
+          shimFallback = candidate;
+        }
+      }
+    }
+    return shimFallback;
+  }
+  for (const dir of dirs) {
+    const candidate = path.join(dir, trimmed);
+    if (isRunnableFile(candidate))
+      return candidate;
+  }
+  return null;
 }
 function findAgyBinary(explicitPath) {
   if (explicitPath) {
     if (existsSync(explicitPath))
       return explicitPath;
-    const resolved = tryWhich(explicitPath);
+    const resolved = resolveCommandOnPath(explicitPath);
     if (resolved)
       return resolved;
     return explicitPath;
   }
+  const envKey = `${process.env.CROWD_CONTROL_AGY_BIN ?? ""}|${process.env.AGY_BIN ?? ""}|${process.env.PATH ?? process.env.Path ?? ""}`;
+  if (cachedAgyKey === envKey && cachedAgyPath && existsSync(cachedAgyPath)) {
+    return cachedAgyPath;
+  }
   const fromEnv = process.env.CROWD_CONTROL_AGY_BIN || process.env.AGY_BIN;
   if (fromEnv && existsSync(fromEnv)) {
+    cachedAgyKey = envKey;
+    cachedAgyPath = fromEnv;
     return fromEnv;
   }
-  const onPath = tryWhich("agy");
-  if (onPath)
+  const onPath = resolveCommandOnPath("agy");
+  if (onPath) {
+    cachedAgyKey = envKey;
+    cachedAgyPath = onPath;
     return onPath;
+  }
   const home = os.homedir();
   const candidates = process.platform === "win32" ? [
     path.join(process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "agy", "bin", "agy.exe"),
@@ -27782,19 +27829,25 @@ function findAgyBinary(explicitPath) {
     "/opt/homebrew/bin/agy"
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate))
+    if (existsSync(candidate)) {
+      cachedAgyKey = envKey;
+      cachedAgyPath = candidate;
       return candidate;
+    }
   }
+  cachedAgyKey = null;
+  cachedAgyPath = null;
   return null;
 }
 function safeRunVersion(bin, args) {
   try {
-    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    const useShell = isWindowsShellShim(bin);
     const stdout = execFileSync(bin, args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 8000,
-      shell: useShell
+      shell: useShell,
+      windowsHide: true
     });
     return { ok: true, stdout: stdout.trim() };
   } catch (err) {
@@ -27807,7 +27860,7 @@ function runDoctor(explicitAgyPath) {
   const platform = process.platform;
   const installCommand = getInstallCommand(platform);
   const issues = [];
-  const bunPath = tryWhich("bun");
+  const bunPath = resolveCommandOnPath("bun");
   const bunVersion = bunPath ? safeRunVersion(bunPath, ["--version"]).stdout : undefined;
   const agyPath = findAgyBinary(explicitAgyPath);
   let agyVersion;
@@ -27865,7 +27918,7 @@ import { randomBytes } from "node:crypto";
 import path4 from "node:path";
 
 // src/core/acp-client.ts
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 // src/core/hygiene.ts
@@ -28366,9 +28419,11 @@ class AcpClient {
       cwd: this.options.cwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      shell: isWindowsShellShim(this.options.command),
       windowsHide: true
     });
     this.child = child;
+    child.stdin.on("error", () => {});
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const trimmed = line.trim();
@@ -28405,14 +28460,6 @@ class AcpClient {
     this.agentCapabilities = initResult?.agentCapabilities ?? {};
     this.agentInfo = initResult?.agentInfo ?? {};
   }
-  supportsFork() {
-    const sc = this.agentCapabilities.sessionCapabilities;
-    if (sc && "fork" in sc && sc.fork !== false && sc.fork !== null)
-      return true;
-    if (this.agentCapabilities.fork === true)
-      return true;
-    return true;
-  }
   async newSession(cwd) {
     const res = await this.request("session/new", {
       cwd,
@@ -28432,57 +28479,105 @@ class AcpClient {
     const parsed = parseProfileSpec(profileSpec.profile);
     let resolvedModelId = session.models?.currentModelId;
     let resolvedThinkingLevel;
+    let warning;
     let configOptions = session.configOptions ?? [];
     const modelConfig = configOptions.find((opt) => opt.category === "model" || opt.id.toLowerCase() === "model" || (opt.name ?? "").toLowerCase() === "model");
+    const isXHighRequest = parsed.thinkingAliases.some((a) => ["xhigh", "extra", "extra_high"].includes(a.toLowerCase()));
+    const buildCombinedQueries = (aliases) => aliases.flatMap((alias) => {
+      const a = alias.toLowerCase();
+      return [
+        `gemini-4-${parsed.modelQuery}-${a}`,
+        `${parsed.modelQuery}-${a}`,
+        `${parsed.modelQuery} (${a})`
+      ];
+    });
+    const combinedModelQueries = buildCombinedQueries(parsed.thinkingAliases);
+    const effortSuffixRe = /(?:^|[-_\s(])(low|medium|high|xhigh|extra|extra_high)(?:\)|$)/i;
+    const pickModelOption = (options, matchFn) => {
+      if (profileSpec.rawModelId) {
+        return matchFn(options, [profileSpec.rawModelId]);
+      }
+      const combined = matchFn(options, combinedModelQueries);
+      if (combined)
+        return combined;
+      const bareCandidates = options.filter((o) => !effortSuffixRe.test(o.value));
+      const bareMatch = matchFn(bareCandidates, [parsed.modelQuery]);
+      if (bareMatch)
+        return bareMatch;
+      if (isXHighRequest) {
+        const highFallback = matchFn(options, buildCombinedQueries(["high"]));
+        if (highFallback) {
+          warning = `Requested profile \`${profileSpec.profile}\` has no xHigh slug advertised; resolved to \`${highFallback.value}\`.`;
+          return highFallback;
+        }
+      }
+      if (!profileSpec.profile.includes(";")) {
+        return matchFn(options, [parsed.modelQuery]);
+      }
+      return;
+    };
     if (modelConfig && modelConfig.options && modelConfig.options.length > 0) {
-      const target = this.matchOption(modelConfig.options, profileSpec.rawModelId ? [profileSpec.rawModelId] : [parsed.modelQuery]);
-      if (target) {
-        if (modelConfig.currentValue !== target.value) {
-          const setRes = await this.request("session/set_config_option", {
-            sessionId: session.sessionId,
-            configId: modelConfig.id,
-            value: target.value
-          }, 15000);
-          if (Array.isArray(setRes?.configOptions)) {
-            configOptions = setRes.configOptions;
-          }
-        }
-        resolvedModelId = target.value;
-      } else {
-        resolvedModelId = modelConfig.currentValue;
+      const target = pickModelOption(modelConfig.options, (opts, qs) => this.matchOption(opts, qs));
+      if (!target) {
+        const advertised = modelConfig.options.map((o) => o.value).join(", ");
+        throw new Error(`Requested profile \`${profileSpec.profile}\`${profileSpec.rawModelId ? ` (rawModelId=${profileSpec.rawModelId})` : ""} did not match any advertised ACP model. Available: ${advertised}`);
       }
+      if (modelConfig.currentValue !== target.value) {
+        const setRes = await this.request("session/set_config_option", {
+          sessionId: session.sessionId,
+          configId: modelConfig.id,
+          value: target.value
+        }, 15000);
+        if (Array.isArray(setRes?.configOptions)) {
+          configOptions = setRes.configOptions;
+        }
+      }
+      resolvedModelId = target.value;
     } else if (session.models?.availableModels?.length) {
-      const target = this.matchModel(session.models.availableModels, profileSpec.rawModelId ?? parsed.modelQuery);
-      if (target) {
-        if (session.models.currentModelId !== target.modelId) {
-          await this.request("session/set_model", {
-            sessionId: session.sessionId,
-            modelId: target.modelId
-          }, 15000);
-        }
-        resolvedModelId = target.modelId;
+      const adapted = session.models.availableModels.map((m2) => ({
+        value: m2.modelId,
+        name: m2.name,
+        raw: m2
+      }));
+      const target = pickModelOption(adapted, (opts, qs) => this.matchOption(opts, qs))?.raw;
+      if (!target) {
+        const advertised = session.models.availableModels.map((m2) => m2.modelId).join(", ");
+        throw new Error(`Requested profile \`${profileSpec.profile}\`${profileSpec.rawModelId ? ` (rawModelId=${profileSpec.rawModelId})` : ""} did not match any advertised ACP model. Available: ${advertised}`);
       }
+      if (session.models.currentModelId !== target.modelId) {
+        await this.request("session/set_model", {
+          sessionId: session.sessionId,
+          modelId: target.modelId
+        }, 15000);
+      }
+      resolvedModelId = target.modelId;
     }
     const thinkingConfig = configOptions.find((opt) => opt.category === "thought_level" || opt.category === "thinking_level" || /think|thought|effort|reason/i.test(opt.id) || /think|effort/i.test(opt.name ?? ""));
     if (thinkingConfig && thinkingConfig.options && thinkingConfig.options.length > 0) {
       const candidates = profileSpec.rawThinkingLevel ? [profileSpec.rawThinkingLevel] : parsed.thinkingAliases;
-      const target = this.matchOption(thinkingConfig.options, candidates);
-      if (target) {
-        if (thinkingConfig.currentValue !== target.value) {
-          await this.request("session/set_config_option", {
-            sessionId: session.sessionId,
-            configId: thinkingConfig.id,
-            value: target.value
-          }, 15000);
+      let target = this.matchOption(thinkingConfig.options, candidates);
+      if (!target && !profileSpec.rawThinkingLevel && isXHighRequest) {
+        target = this.matchOption(thinkingConfig.options, ["high", "High"]);
+        if (target) {
+          warning = `Requested profile \`${profileSpec.profile}\` has no xHigh thinking level; resolved to \`${target.value}\`.`;
         }
-        resolvedThinkingLevel = target.value;
-      } else {
-        resolvedThinkingLevel = thinkingConfig.currentValue;
       }
+      if (!target) {
+        const advertised = thinkingConfig.options.map((o) => o.value).join(", ");
+        throw new Error(`Requested thinking level for \`${profileSpec.profile}\` did not match any advertised ACP option. Available: ${advertised}`);
+      }
+      if (thinkingConfig.currentValue !== target.value) {
+        await this.request("session/set_config_option", {
+          sessionId: session.sessionId,
+          configId: thinkingConfig.id,
+          value: target.value
+        }, 15000);
+      }
+      resolvedThinkingLevel = target.value;
     } else if (profileSpec.rawThinkingLevel) {
       resolvedThinkingLevel = profileSpec.rawThinkingLevel;
     }
-    return { resolvedModelId, resolvedThinkingLevel };
+    return { resolvedModelId, resolvedThinkingLevel, ...warning ? { warning } : {} };
   }
   async prompt(sessionId, text, timeoutMs = 240000) {
     const res = await this.request("session/prompt", {
@@ -28525,6 +28620,15 @@ class AcpClient {
     try {
       child.kill();
     } catch {}
+    if (process.platform === "win32" && child.pid && child.exitCode === null && child.signalCode === null) {
+      const killTreeTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null && child.pid) {
+          execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 4000 }, () => {});
+        }
+      }, 300);
+      killTreeTimer.unref?.();
+      child.once("exit", () => clearTimeout(killTreeTimer));
+    }
     await waitExit;
   }
   matchOption(options, queries) {
@@ -28540,10 +28644,6 @@ class AcpClient {
         return partial2;
     }
     return;
-  }
-  matchModel(models, query) {
-    const q2 = query.toLowerCase();
-    return models.find((m2) => m2.modelId.toLowerCase() === q2 || (m2.name ?? "").toLowerCase() === q2) ?? models.find((m2) => m2.modelId.toLowerCase().includes(q2) || (m2.name ?? "").toLowerCase().includes(q2));
   }
   request(method, params, timeoutMs) {
     if (!this.child || this.closed) {
@@ -28567,10 +28667,12 @@ class AcpClient {
     this.writeLine(payload);
   }
   writeLine(payload) {
-    if (!this.child || this.closed)
+    if (!this.child || this.closed || this.child.stdin.destroyed || !this.child.stdin.writable)
       return;
-    this.child.stdin.write(`${JSON.stringify(payload)}
+    try {
+      this.child.stdin.write(`${JSON.stringify(payload)}
 `);
+    } catch {}
   }
   handleStdoutLine(line) {
     let msg;
@@ -28674,7 +28776,7 @@ class AcpClient {
 }
 
 // src/core/quota.ts
-import { execFile } from "node:child_process";
+import { execFile as execFile2 } from "node:child_process";
 function toBucket(raw, fallbackId) {
   if (!raw || typeof raw.remaining_fraction !== "number" || !Number.isFinite(raw.remaining_fraction)) {
     return null;
@@ -28719,10 +28821,10 @@ async function fetchLiveQuota(options) {
   const agyBin = options?.agyCommand ?? findAgyBinary();
   if (!agyBin)
     return null;
-  const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(agyBin);
+  const useShell = isWindowsShellShim(agyBin);
   const timeoutMs = options?.timeoutMs ?? 15000;
   return new Promise((resolve) => {
-    execFile(agyBin, ["-p", "/usage", "--output-format", "json"], {
+    execFile2(agyBin, ["-p", "/usage", "--output-format", "json"], {
       encoding: "utf8",
       timeout: timeoutMs,
       shell: useShell,
@@ -29116,7 +29218,7 @@ Then authenticate with \`agy acp --login\`.`);
         if (targetSession?.role === "scout") {
           const toolCall = params.toolCall ?? {};
           const kind = String(toolCall.kind ?? "").toLowerCase();
-          if (kind === "edit" || kind === "delete" || kind === "write") {
+          if (kind === "edit" || kind === "delete" || kind === "write" || kind === "execute") {
             return "deny";
           }
         }
@@ -29138,6 +29240,15 @@ Then authenticate with \`agy acp --login\`.`);
       const resolved = await client.applyProfile(sessionInfo, profileSpec);
       state.resolvedModelId = resolved.resolvedModelId;
       state.resolvedThinkingLevel = resolved.resolvedThinkingLevel;
+      if (resolved.warning) {
+        state.hygieneChecks.push({
+          law: 1,
+          name: "Profile Fallback",
+          passed: false,
+          severity: "warn",
+          detail: resolved.warning
+        });
+      }
       scoutState.lastActivity = `Warming KV cache (${profileSpec.profile})...`;
       this.store.saveRunState(state);
       const promptRes = await client.prompt(sessionInfo.sessionId, scoutPrompt, options.scoutTimeoutMs ?? 180000);
@@ -29353,6 +29464,15 @@ Then authenticate with \`agy acp --login\`.`);
           state.resolvedModelId = resolved.resolvedModelId;
         if (!state.resolvedThinkingLevel)
           state.resolvedThinkingLevel = resolved.resolvedThinkingLevel;
+        if (resolved.warning && !state.hygieneChecks.some((h2) => h2.name === "Profile Fallback" && h2.detail === resolved.warning)) {
+          state.hygieneChecks.push({
+            law: 1,
+            name: "Profile Fallback",
+            passed: false,
+            severity: "warn",
+            detail: resolved.warning
+          });
+        }
         coldSessions.push({ crow: crowState, contract });
       }
       state.status = "MURDER_RUNNING";

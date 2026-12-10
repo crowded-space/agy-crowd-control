@@ -1,10 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { DoctorReport } from "./types.js";
 
 export const MIN_AGY_VERSION = "1.5.23";
+
+let cachedAgyKey: string | null = null;
+let cachedAgyPath: string | null = null;
+
+export function isWindowsShellShim(bin: string): boolean {
+  return process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+}
 
 export function parseSemver(raw: string): [number, number, number] | null {
   const match = raw.match(/(\d+)\.(\d+)\.(\d+)/);
@@ -30,45 +37,101 @@ export function getInstallCommand(platform: NodeJS.Platform = process.platform):
   return "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 }
 
-function tryWhich(cmd: string): string | null {
+function isRunnableFile(filePath: string): boolean {
   try {
-    const tool = process.platform === "win32" ? "where" : "which";
-    const out = execFileSync(tool, [cmd], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 4000,
-    }).trim();
-    const lines = out
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (process.platform === "win32" && lines.length > 1) {
-      const exe = lines.find((l) => /\.exe$/i.test(l));
-      if (exe) return exe;
-      const cmdShim = lines.find((l) => /\.(cmd|bat)$/i.test(l));
-      if (cmdShim) return cmdShim;
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      accessSync(filePath, constants.X_OK);
     }
-    return lines[0] ?? null;
+    return true;
   } catch {
-    return null;
+    return false;
   }
+}
+
+/**
+ * Pure-Node PATH lookup (never spawns `where.exe` / `which`, eliminating
+ * visible console-window flickers on Windows during background polling).
+ */
+export function resolveCommandOnPath(cmd: string): string | null {
+  const trimmed = cmd.trim();
+  if (!trimmed) return null;
+
+  if (path.isAbsolute(trimmed) || trimmed.includes("/") || trimmed.includes("\\")) {
+    return isRunnableFile(trimmed) ? trimmed : null;
+  }
+
+  const rawPath = process.env.PATH ?? process.env.Path ?? "";
+  const dirs = rawPath
+    .split(path.delimiter)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+
+  if (process.platform === "win32") {
+    const hasExt = Boolean(path.extname(trimmed));
+    const pathextRaw = (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+      .split(";")
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.startsWith("."));
+    const prioritizedExts = Array.from(
+      new Set([".exe", ".cmd", ".bat", ".com", ...pathextRaw]),
+    );
+
+    let shimFallback: string | null = null;
+    for (const dir of dirs) {
+      if (hasExt) {
+        const direct = path.join(dir, trimmed);
+        if (isRunnableFile(direct)) return direct;
+        continue;
+      }
+      for (const ext of prioritizedExts) {
+        const candidate = path.join(dir, `${trimmed}${ext}`);
+        if (!isRunnableFile(candidate)) continue;
+        if (ext === ".exe" || ext === ".com") {
+          return candidate;
+        }
+        if (!shimFallback) {
+          shimFallback = candidate;
+        }
+      }
+    }
+    return shimFallback;
+  }
+
+  for (const dir of dirs) {
+    const candidate = path.join(dir, trimmed);
+    if (isRunnableFile(candidate)) return candidate;
+  }
+  return null;
 }
 
 export function findAgyBinary(explicitPath?: string): string | null {
   if (explicitPath) {
     if (existsSync(explicitPath)) return explicitPath;
-    const resolved = tryWhich(explicitPath);
+    const resolved = resolveCommandOnPath(explicitPath);
     if (resolved) return resolved;
     return explicitPath;
   }
 
+  const envKey = `${process.env.CROWD_CONTROL_AGY_BIN ?? ""}|${process.env.AGY_BIN ?? ""}|${process.env.PATH ?? process.env.Path ?? ""}`;
+  if (cachedAgyKey === envKey && cachedAgyPath && existsSync(cachedAgyPath)) {
+    return cachedAgyPath;
+  }
+
   const fromEnv = process.env.CROWD_CONTROL_AGY_BIN || process.env.AGY_BIN;
   if (fromEnv && existsSync(fromEnv)) {
+    cachedAgyKey = envKey;
+    cachedAgyPath = fromEnv;
     return fromEnv;
   }
 
-  const onPath = tryWhich("agy");
-  if (onPath) return onPath;
+  const onPath = resolveCommandOnPath("agy");
+  if (onPath) {
+    cachedAgyKey = envKey;
+    cachedAgyPath = onPath;
+    return onPath;
+  }
 
   const home = os.homedir();
   const candidates =
@@ -85,20 +148,27 @@ export function findAgyBinary(explicitPath?: string): string | null {
         ];
 
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) {
+      cachedAgyKey = envKey;
+      cachedAgyPath = candidate;
+      return candidate;
+    }
   }
 
+  cachedAgyKey = null;
+  cachedAgyPath = null;
   return null;
 }
 
 function safeRunVersion(bin: string, args: string[]): { ok: boolean; stdout: string } {
   try {
-    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    const useShell = isWindowsShellShim(bin);
     const stdout = execFileSync(bin, args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 8000,
       shell: useShell,
+      windowsHide: true,
     });
     return { ok: true, stdout: stdout.trim() };
   } catch (err: unknown) {
@@ -112,7 +182,7 @@ export function runDoctor(explicitAgyPath?: string): DoctorReport {
   const installCommand = getInstallCommand(platform);
   const issues: string[] = [];
 
-  const bunPath = tryWhich("bun");
+  const bunPath = resolveCommandOnPath("bun");
   const bunVersion = bunPath ? safeRunVersion(bunPath, ["--version"]).stdout : undefined;
 
   const agyPath = findAgyBinary(explicitAgyPath);

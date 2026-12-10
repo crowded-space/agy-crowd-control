@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
+setDefaultTimeout(15_000);
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { isVersionAtLeast } from "../src/core/env.js";
+import { isVersionAtLeast, isWindowsShellShim, resolveCommandOnPath } from "../src/core/env.js";
 import {
   buildScoutPrompt,
   checkDisjointFileOwnership,
@@ -227,10 +228,11 @@ describe("E2E Scout -> Fork -> Murder Orchestrator (Mock ACP)", () => {
       expect(state.scout.status).toBe("COMPLETED");
       expect(state.scout.telemetry.totalInputTokens).toBe(42_000);
 
-      // Verify Scout transcript proves CROWD_CONTROL_CHILD=1 and Scout edit block worked
+      // Verify Scout transcript proves CROWD_CONTROL_CHILD=1 and Scout edit+execute blocks worked
       const scoutTranscript = orchestrator.getTranscript(state.runId, "scout");
       expect(scoutTranscript).toContain("child_guard=true");
       expect(scoutTranscript).toContain("scout_edit_blocked=true");
+      expect(scoutTranscript).toContain("scout_exec_blocked=true");
 
       // Verify all 3 Crows hit ~94.8% KV cache on Turn 1 and parsed Canonical Output Contracts
       expect(state.crows).toHaveLength(3);
@@ -290,6 +292,76 @@ describe("E2E Scout -> Fork -> Murder Orchestrator (Mock ACP)", () => {
     } finally {
       rmSync(tmpData, { recursive: true, force: true });
       rmSync(tmpWork, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves combined-slug ACP models accurately, warns cleanly on xHigh->High fallback, and fails fast on unknown models", async () => {
+    const tmpData = makeTempDir("cc-comb-");
+    const tmpWork = makeTempDir("cc-comb-w-");
+    try {
+      const orch = new MurderOrchestrator(tmpData);
+
+      // Hydrogen;High must pick gemini-4-hydrogen-high even though medium is listed first
+      const highRun = await orch.runManifest({
+        profile: "Hydrogen;High",
+        scout: { workspaceDir: tmpWork, scopeSummary: "Combined slug high", targetFiles: ["a.ts"] },
+        murder: [
+          {
+            taskId: "CROW-CH1",
+            roleTitle: "High Crow",
+            goal: "Test combined high",
+            ownedFiles: ["a.ts"],
+            instructions: ["Do a"],
+            successCriteria: ["Done"],
+          },
+        ],
+        options: { agyCommand: process.execPath, agyArgs: ["run", MOCK_ACP_SCRIPT, "--combined-models"] },
+      });
+      expect(highRun.resolvedModelId).toBe("gemini-4-hydrogen-high");
+      expect(highRun.status).toBe("COMPLETED");
+
+      // Hydrogen;xHigh without -xhigh slug must fall back to -high with a Law #1 warning (NEVER -medium!)
+      const xhighRun = await orch.runManifest({
+        profile: "Hydrogen;xHigh",
+        scout: { workspaceDir: tmpWork, scopeSummary: "Combined slug xhigh", targetFiles: ["b.ts"] },
+        murder: [
+          {
+            taskId: "CROW-CX1",
+            roleTitle: "xHigh Crow",
+            goal: "Test combined xhigh fallback",
+            ownedFiles: ["b.ts"],
+            instructions: ["Do b"],
+            successCriteria: ["Done"],
+          },
+        ],
+        options: { agyCommand: process.execPath, agyArgs: ["run", MOCK_ACP_SCRIPT, "--combined-models"] },
+      });
+      expect(xhighRun.resolvedModelId).toBe("gemini-4-hydrogen-high");
+      expect(xhighRun.hygieneChecks.some((h) => h.law === 1 && h.severity === "warn" && h.detail.includes("gemini-4-hydrogen-high"))).toBe(true);
+
+      // Unknown model must throw instead of silently falling back to default (Neon)
+      await expect(
+        orch.startScout(
+          { workspaceDir: tmpWork, scopeSummary: "Unknown model", targetFiles: ["c.ts"] },
+          { profile: "NonexistentModel;High" },
+          { agyCommand: process.execPath, agyArgs: ["run", MOCK_ACP_SCRIPT, "--combined-models"] },
+        ),
+      ).rejects.toThrow(/did not match any advertised ACP model/i);
+    } finally {
+      rmSync(tmpData, { recursive: true, force: true });
+      rmSync(tmpWork, { recursive: true, force: true });
+    }
+  });
+
+  test("pure-Node PATH resolver finds running executable without spawning shell and detects Windows shims", () => {
+    expect(resolveCommandOnPath(process.execPath)).toBe(process.execPath);
+    expect(resolveCommandOnPath("definitely-not-a-real-binary-xyz-999")).toBeNull();
+    if (process.platform === "win32") {
+      expect(isWindowsShellShim("C:\\tools\\agy.cmd")).toBe(true);
+      expect(isWindowsShellShim("C:\\tools\\agy.bat")).toBe(true);
+      expect(isWindowsShellShim("C:\\tools\\agy.exe")).toBe(false);
+    } else {
+      expect(isWindowsShellShim("/usr/bin/agy.cmd")).toBe(false);
     }
   });
 });
@@ -537,7 +609,7 @@ describe("Antigravity Plugin Manifest & Bundle Compliance", () => {
     expect(grade.breakdown.agentTests.filesFound).toHaveLength(0);
     expect(grade.breakdown.scopeDiscipline.score).toBe(10);
     expect(grade.totalScore).toBe(40);
-  }, 15_000);
+  });
 
   test("5-turn fork-cache reproducer probe runs cleanly and renders markdown table", async () => {
     const report = await runForkCacheProbe({

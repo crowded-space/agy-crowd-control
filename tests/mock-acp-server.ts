@@ -40,7 +40,29 @@ function requestPermission(params: Record<string, unknown>): Promise<unknown> {
   });
 }
 
+const COMBINED_MODELS = process.argv.includes("--combined-models");
+
 function buildConfigOptions(session: MockSession) {
+  if (COMBINED_MODELS) {
+    // Mirrors live `agy models` ordering where medium appears BEFORE high
+    return [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: session.model,
+        options: [
+          { value: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+          { value: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { value: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+          { value: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+          { value: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+        ],
+      },
+    ];
+  }
+
   return [
     {
       id: "model",
@@ -121,6 +143,18 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
 
     const scoutEditBlocked = permRes?.outcome?.optionId === "reject_once";
 
+    // Also probe Scout's shell-execute guard: must deny `kind: "execute"`
+    const execPermRes = (await requestPermission({
+      sessionId,
+      toolCall: { toolCallId: `tc-${sessionId}-exec-probe`, title: "Probe shell exec", kind: "execute" },
+      options: [
+        { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+      ],
+    })) as { outcome?: { optionId?: string } };
+
+    const scoutExecBlocked = execPermRes?.outcome?.optionId === "reject_once";
+
     session.warmedTokens = 42_000;
     const usage = {
       inputTokens: 42_000,
@@ -135,7 +169,7 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
       "- plan.md",
       "- src/shared.ts",
       "KEY_SYMBOLS_AND_CONVENTIONS:",
-      `- child_guard=${childGuardActive}, scout_edit_blocked=${scoutEditBlocked}`,
+      `- child_guard=${childGuardActive}, scout_edit_blocked=${scoutEditBlocked}, scout_exec_blocked=${scoutExecBlocked}`,
       "RISKS_OR_GAPS:",
       "- NONE",
     ].join("\n");
