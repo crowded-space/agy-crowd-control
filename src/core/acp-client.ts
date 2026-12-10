@@ -171,10 +171,12 @@ function num(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-function normalizeLocationPath(raw: string): string {
-  // Real agy acp on Windows can emit "/C:/Users/..." in tool_call_update vs "C:\\Users\\..." in tool_call
-  const stripped = raw.replace(/^\/([a-zA-Z]:[\\/])/, "$1");
-  return stripped.replace(/\\/g, "/");
+export function normalizeLocationPath(raw: string): string {
+  // Real agy acp on Windows can emit "/C:/Users/...", "file:///c:/Users/...", or "c:\\Users\\..." across tool updates
+  const withoutScheme = raw.trim().replace(/^file:\/\/\/?/i, "/");
+  const stripped = withoutScheme.replace(/^\/([a-zA-Z]:[\\/])/, "$1");
+  const slashed = stripped.replace(/\\/g, "/");
+  return slashed.replace(/^([a-z]):\//, (_m, drive: string) => `${drive.toUpperCase()}:/`);
 }
 
 function extractLocations(rawLocations: unknown): string[] {
@@ -476,7 +478,7 @@ export class AcpClient {
   async prompt(
     sessionId: string,
     text: string,
-    timeoutMs = 240_000,
+    timeoutMs = 0,
   ): Promise<{ stopReason?: string; usage?: AcpUsageSnapshot; raw: Record<string, unknown> }> {
     const res = (await this.request(
       "session/prompt",
@@ -593,10 +595,13 @@ export class AcpClient {
     const payload: JsonRpcRequest = { jsonrpc: "2.0", id, method, params };
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`ACP RPC timed out after ${timeoutMs}ms: ${method}`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0 && Number.isFinite(timeoutMs)
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`ACP RPC timed out after ${timeoutMs}ms: ${method}`));
+            }, timeoutMs)
+          : undefined;
 
       this.pending.set(id, { resolve, reject, method, timer });
       this.writeLine(payload);

@@ -163,16 +163,26 @@ async function handlePrompt(id: number | string, params: Record<string, unknown>
       outputTokens: 320,
     };
 
-    const scoutReply = [
-      "SCOUT_STATUS: READY",
-      "FILES_LOADED:",
-      "- plan.md",
-      "- src/shared.ts",
-      "KEY_SYMBOLS_AND_CONVENTIONS:",
-      `- child_guard=${childGuardActive}, scout_edit_blocked=${scoutEditBlocked}, scout_exec_blocked=${scoutExecBlocked}`,
-      "RISKS_OR_GAPS:",
-      "- NONE",
-    ].join("\n");
+    const scoutReply = promptText.includes("BLOCKED_SCOUT_TEST")
+      ? [
+          "SCOUT_STATUS: BLOCKED",
+          "FILES_LOADED:",
+          "- NONE",
+          "KEY_SYMBOLS_AND_CONVENTIONS:",
+          "- NONE",
+          "RISKS_OR_GAPS:",
+          "- Critical spec file missing in workspace",
+        ].join("\n")
+      : [
+          "SCOUT_STATUS: READY",
+          "FILES_LOADED:",
+          "- plan.md",
+          "- src/shared.ts",
+          "KEY_SYMBOLS_AND_CONVENTIONS:",
+          `- child_guard=${childGuardActive}, scout_edit_blocked=${scoutEditBlocked}, scout_exec_blocked=${scoutExecBlocked}`,
+          "RISKS_OR_GAPS:",
+          "- NONE",
+        ].join("\n");
 
     sendNotification("session/update", {
       sessionId,

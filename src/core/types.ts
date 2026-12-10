@@ -251,9 +251,9 @@ export interface ManifestOptions {
   dangerouslySkipPermissions?: boolean;
   /** Optional custom agent name (`--agent <name>`) */
   agent?: string;
-  /** Hard per-Crow timeout in ms (default 240_000 = 4 min; Law #4 warns at 180_000 = 3 min) */
+  /** Optional hard per-Crow timeout in ms (default 0 = unlimited; Law #4 soft-warns at 180_000 = 3 min in scout-fork mode) */
   crowTimeoutMs?: number;
-  /** Scout warmup timeout in ms (default 180_000 = 3 min) */
+  /** Scout warmup timeout in ms (default 180_000 = 3 min; pass 0 for unlimited) */
   scoutTimeoutMs?: number;
   /** Allow overlapping ownedFiles across parallel Crows (default false) */
   allowFileOverlap?: boolean;

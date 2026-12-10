@@ -27965,6 +27965,31 @@ function createEmptyTelemetry() {
 // src/core/hygiene.ts
 var HOT_CACHE_TARGET_MS = 180000;
 var HOT_CACHE_CLIFF_MS = 300000;
+var QUOTA_EXHAUSTED_BANNER_RE = /(?:individual\s+quota\s+reached|quota\s+(?:reached|exceeded|exhausted)|rate[- ]limit\s+(?:reached|exceeded)|RESOURCE_EXHAUSTED)/i;
+function extractQuotaBannerLine(text) {
+  if (!QUOTA_EXHAUSTED_BANNER_RE.test(text))
+    return null;
+  const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => QUOTA_EXHAUSTED_BANNER_RE.test(l));
+  return line ?? "Plan quota / rate limit exhausted before completion.";
+}
+function parseScoutReadiness(rawText) {
+  const text = rawText.trim();
+  const quotaBanner = extractQuotaBannerLine(text);
+  const matches = Array.from(text.matchAll(/(?:^|\r?\n)\s*(?:\*\*)?SCOUT_STATUS(?:\*\*)?:\s*([A-Z_]+)/gi));
+  const lastStatus = matches.length > 0 ? matches[matches.length - 1][1].toUpperCase() : null;
+  if (lastStatus === "BLOCKED") {
+    const riskMatch = text.match(/(?:^|\r?\n)\s*(?:\*\*)?RISKS_OR_GAPS(?:\*\*)?:\s*(?:\r?\n)?([^\r\n]+)/i);
+    const reason = riskMatch?.[1]?.replace(/^\s*[-*•]\s+/, "").trim();
+    return {
+      status: "BLOCKED",
+      reason: reason && reason.toUpperCase() !== "NONE" ? reason : "Scout reported SCOUT_STATUS: BLOCKED."
+    };
+  }
+  if (lastStatus !== "READY" && quotaBanner) {
+    return { status: "BLOCKED", reason: `Quota exhausted during Scout warmup: ${quotaBanner}` };
+  }
+  return { status: "READY" };
+}
 function parseProfileSpec(profile) {
   const trimmed = profile.trim();
   const preset = MURDER_PROFILE_PRESETS[trimmed];
@@ -28234,24 +28259,54 @@ function checkScoutPrefixHygiene(scoutPrompt, hasBenchmarkSalt) {
     detail: "Scout pre-fork prompt is clean of timestamps, UUIDs, and worker IDs."
   };
 }
-function checkDisjointFileOwnership(crows, allowFileOverlap = false) {
-  const ownerMap = new Map;
+function normalizeOwnedPath(rawFile, workspaceDir) {
+  const trimmed = rawFile.trim();
+  if (!trimmed)
+    return "";
+  const resolved = workspaceDir && !path2.isAbsolute(trimmed) ? path2.resolve(workspaceDir, trimmed) : path2.normalize(trimmed);
+  const slashed = resolved.replace(/\\/g, "/").replace(/\/+$/, "");
+  return slashed.toLowerCase();
+}
+function checkDisjointFileOwnership(crows, allowFileOverlap = false, workspaceDir) {
+  const entries = [];
   for (const crow of crows) {
     if (crow.isVerifier)
       continue;
+    const seenForCrow = new Set;
     for (const rawFile of crow.ownedFiles) {
-      const normalized = path2.normalize(rawFile).replace(/\\/g, "/").toLowerCase();
-      const list = ownerMap.get(normalized) ?? [];
-      list.push(crow.taskId);
-      ownerMap.set(normalized, list);
+      const norm = normalizeOwnedPath(rawFile, workspaceDir);
+      if (!norm || seenForCrow.has(norm))
+        continue;
+      seenForCrow.add(norm);
+      entries.push({ taskId: crow.taskId, raw: rawFile.trim(), norm });
     }
   }
-  const conflicts = [];
+  const conflictSet = new Set;
+  const ownerMap = new Map;
+  for (const e of entries) {
+    const list = ownerMap.get(e.norm) ?? [];
+    list.push(e.taskId);
+    ownerMap.set(e.norm, list);
+  }
   for (const [file2, owners] of ownerMap.entries()) {
     if (owners.length > 1) {
-      conflicts.push(`${file2} (${owners.join(", ")})`);
+      conflictSet.add(`${file2} (${owners.join(", ")})`);
     }
   }
+  for (let i = 0;i < entries.length; i++) {
+    for (let j2 = i + 1;j2 < entries.length; j2++) {
+      const a = entries[i];
+      const b = entries[j2];
+      if (a.taskId === b.taskId || a.norm === b.norm)
+        continue;
+      if (b.norm.startsWith(`${a.norm}/`)) {
+        conflictSet.add(`${a.raw} (${a.taskId}) overlaps ${b.raw} (${b.taskId})`);
+      } else if (a.norm.startsWith(`${b.norm}/`)) {
+        conflictSet.add(`${b.raw} (${b.taskId}) overlaps ${a.raw} (${a.taskId})`);
+      }
+    }
+  }
+  const conflicts = Array.from(conflictSet);
   if (conflicts.length > 0) {
     return {
       law: 5,
@@ -28289,40 +28344,68 @@ function checkModelParity(scoutModel, scoutThinking, crowModel, crowThinking, ta
     detail: `${taskId} matched Scout model=${scoutModel ?? "default"} thinking=${scoutThinking ?? "default"}.`
   };
 }
+var CROW_CONTRACT_KEYS = "STATUS|TASK_ID|RESULT|ARTIFACTS|KEY_FINDINGS|ASSUMPTIONS|RISKS_OR_GAPS|VERIFICATION|PROVENANCE|NEXT_ACTION";
 function parseCanonicalCrowReport(rawText, fallbackTaskId) {
   const text = rawText.trim();
-  const statusIdx = text.lastIndexOf("STATUS:");
-  const block = statusIdx >= 0 ? text.slice(statusIdx) : text;
-  const cleaned = block.replace(/```[a-z]*\r?\n?/gi, "").trim();
-  const extractSingle = (key) => {
-    const re = new RegExp(`^${key}:\\s*(.*)$`, "mi");
+  const statusMatches = Array.from(text.matchAll(/(?:^|\r?\n)\s*(?:\*\*)?STATUS(?:\*\*)?:\s*/gi));
+  const lastStatusMatch = statusMatches.length > 0 ? statusMatches[statusMatches.length - 1] : null;
+  const statusIdx = lastStatusMatch?.index ?? -1;
+  const block = statusIdx >= 0 ? text.slice(statusIdx).replace(/^\r?\n/, "") : text;
+  const cleaned = block.replace(/```[a-z]*\r?\n?/gi, "").replace(/\*\*([A-Z_]+):\*\*/g, "$1:").replace(/\*\*([A-Z_]+)\*\*:/g, "$1:").trim();
+  const extractFieldBody = (key) => {
+    const re = new RegExp(`(?:^|\\r?\\n)\\s*${key}:[ \\t]*([\\s\\S]*?)(?=(?:\\r?\\n\\s*(?:${CROW_CONTRACT_KEYS}):)|$)`, "i");
     const m2 = cleaned.match(re);
-    return m2 ? m2[1].trim() : undefined;
+    if (!m2)
+      return;
+    const val = m2[1].trim();
+    return val || undefined;
+  };
+  const extractSingle = (key) => {
+    const body = extractFieldBody(key);
+    if (!body)
+      return;
+    return body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).join(" ");
   };
   const extractBullets = (key) => {
-    const re = new RegExp(`^${key}:\\s*(?:\\r?\\n)((?:\\s*-\\s+.*(?:\\r?\\n|$))+)`, "mi");
-    const m2 = cleaned.match(re);
-    if (m2) {
-      return m2[1].split(/\r?\n/).map((line) => line.replace(/^\s*-\s+/, "").trim()).filter((v2) => v2 && v2.toUpperCase() !== "NONE");
+    const body = extractFieldBody(key);
+    if (!body)
+      return [];
+    const lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const items = [];
+    for (const line of lines) {
+      const stripped = line.replace(/^(?:[-*•]|\d+[.)])\s+/, "").trim();
+      if (!stripped || stripped.toUpperCase() === "NONE")
+        continue;
+      items.push(stripped);
     }
-    const inline = extractSingle(key);
-    if (inline && inline.toUpperCase() !== "NONE") {
-      return [inline];
-    }
-    return [];
+    return items;
   };
-  const rawStatus = (extractSingle("STATUS") ?? "").toUpperCase();
+  const rawStatusToken = (extractSingle("STATUS") ?? "").split(/\s+/)[0]?.toUpperCase() ?? "";
   const validStatuses = ["COMPLETED", "BLOCKED", "FAILED", "PARTIAL"];
-  const status = validStatuses.includes(rawStatus) ? rawStatus : statusIdx >= 0 ? "PARTIAL" : "COMPLETED";
-  const rawVerif = (extractSingle("VERIFICATION") ?? "NOT_RUN").toUpperCase();
+  const hasValidStatus = statusIdx >= 0 && validStatuses.includes(rawStatusToken);
+  const quotaBanner = !hasValidStatus ? extractQuotaBannerLine(text) : null;
+  const status = hasValidStatus ? rawStatusToken : quotaBanner ? "BLOCKED" : !text ? "FAILED" : "PARTIAL";
+  const rawVerifToken = (extractSingle("VERIFICATION") ?? "NOT_RUN").split(/\s+/)[0]?.toUpperCase() ?? "NOT_RUN";
   const validVerifs = ["PASSED", "FAILED", "NOT_RUN"];
-  const verification = validVerifs.includes(rawVerif) ? rawVerif : "NOT_RUN";
-  const artifactsRaw = extractSingle("ARTIFACTS");
-  const artifacts = artifactsRaw && artifactsRaw.toUpperCase() !== "NONE" ? artifactsRaw.split(/[,\n]/).map((s) => s.replace(/^-\s*/, "").trim()).filter(Boolean) : extractBullets("ARTIFACTS");
-  const provenanceRaw = extractSingle("PROVENANCE");
-  const provenance = provenanceRaw && provenanceRaw.toUpperCase() !== "NONE" ? provenanceRaw.split(/[,\n]/).map((s) => s.replace(/^-\s*/, "").trim()).filter(Boolean) : extractBullets("PROVENANCE");
+  const verification = validVerifs.includes(rawVerifToken) ? rawVerifToken : "NOT_RUN";
+  const artifactsBody = extractFieldBody("ARTIFACTS");
+  const artifacts = artifactsBody ? artifactsBody.split(/\r?\n/).flatMap((line) => {
+    const clean = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "").trim();
+    if (!clean || clean.toUpperCase() === "NONE")
+      return [];
+    return clean.split(",").map((s) => s.trim()).filter((s) => s && s.toUpperCase() !== "NONE");
+  }) : [];
+  const provenanceBody = extractFieldBody("PROVENANCE");
+  const provenance = provenanceBody ? provenanceBody.split(/\r?\n/).map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "").trim()).filter((s) => s && s.toUpperCase() !== "NONE") : [];
   const taskId = extractSingle("TASK_ID") || fallbackTaskId;
-  const result = extractSingle("RESULT") || (text.length > 320 ? `${text.slice(0, 317)}...` : text || "No output returned.");
+  const parsedResult = extractSingle("RESULT");
+  const result = parsedResult || (quotaBanner ? `Quota exhausted: ${quotaBanner}` : text.length > 320 ? `${text.slice(0, 317)}...` : text || "No output returned.");
+  const risks = extractBullets("RISKS_OR_GAPS");
+  if (quotaBanner && !risks.some((r2) => QUOTA_EXHAUSTED_BANNER_RE.test(r2))) {
+    risks.push(`Execution halted by plan quota limit: ${quotaBanner}`);
+  } else if (!hasValidStatus) {
+    risks.push(!text ? "Crow returned empty output without a Canonical Crow Output Contract." : "Crow omitted a valid Canonical Crow Output Contract (STATUS: block); inspect transcript before accepting.");
+  }
   return {
     status,
     taskId,
@@ -28330,11 +28413,11 @@ function parseCanonicalCrowReport(rawText, fallbackTaskId) {
     artifacts,
     keyFindings: extractBullets("KEY_FINDINGS"),
     assumptions: extractBullets("ASSUMPTIONS"),
-    risksOrGaps: extractBullets("RISKS_OR_GAPS"),
+    risksOrGaps: risks,
     verification,
     provenance,
-    nextAction: extractSingle("NEXT_ACTION") || "NONE",
-    parsedCleanly: statusIdx >= 0 && Boolean(extractSingle("RESULT"))
+    nextAction: extractSingle("NEXT_ACTION") || (quotaBanner ? "Wait for quota reset and re-dispatch." : !hasValidStatus ? "Inspect transcript and verify output." : "NONE"),
+    parsedCleanly: !quotaBanner && hasValidStatus && Boolean(parsedResult)
   };
 }
 
@@ -28376,8 +28459,10 @@ function num(v2) {
   return typeof v2 === "number" && Number.isFinite(v2) ? v2 : undefined;
 }
 function normalizeLocationPath(raw) {
-  const stripped = raw.replace(/^\/([a-zA-Z]:[\\/])/, "$1");
-  return stripped.replace(/\\/g, "/");
+  const withoutScheme = raw.trim().replace(/^file:\/\/\/?/i, "/");
+  const stripped = withoutScheme.replace(/^\/([a-zA-Z]:[\\/])/, "$1");
+  const slashed = stripped.replace(/\\/g, "/");
+  return slashed.replace(/^([a-z]):\//, (_m, drive) => `${drive.toUpperCase()}:/`);
 }
 function extractLocations(rawLocations) {
   if (!Array.isArray(rawLocations))
@@ -28579,7 +28664,7 @@ class AcpClient {
     }
     return { resolvedModelId, resolvedThinkingLevel, ...warning ? { warning } : {} };
   }
-  async prompt(sessionId, text, timeoutMs = 240000) {
+  async prompt(sessionId, text, timeoutMs = 0) {
     const res = await this.request("session/prompt", {
       sessionId,
       prompt: [{ type: "text", text }]
@@ -28652,10 +28737,10 @@ class AcpClient {
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`ACP RPC timed out after ${timeoutMs}ms: ${method}`));
-      }, timeoutMs);
+      }, timeoutMs) : undefined;
       this.pending.set(id, { resolve, reject, method, timer });
       this.writeLine(payload);
     });
@@ -29430,6 +29515,22 @@ Then authenticate with \`agy acp --login\`.`);
       if (promptRes.usage && scoutState.telemetry.turns.length === 0) {
         recordUsage(scoutState, promptRes.usage);
       }
+      this.store.flushRun(runId);
+      const scoutTranscript = this.store.readTranscript(runId, "scout");
+      const readiness = parseScoutReadiness(scoutTranscript);
+      if (readiness.status === "BLOCKED") {
+        const msg = readiness.reason ?? "Scout reported BLOCKED during warmup.";
+        scoutState.status = "BLOCKED";
+        scoutState.error = msg;
+        scoutState.completedAt = new Date().toISOString();
+        scoutState.durationMs = Date.now() - startedMs;
+        scoutState.lastActivity = `Blocked: ${msg.slice(0, 96)}`;
+        state.status = "FAILED";
+        state.error = msg;
+        this.store.saveRunState(state, { immediate: true });
+        await this.closeRun(runId);
+        throw new Error(msg);
+      }
       const nowMs = Date.now();
       scoutState.status = "COMPLETED";
       scoutState.completedAt = new Date(nowMs).toISOString();
@@ -29466,9 +29567,10 @@ Then authenticate with \`agy acp --login\`.`);
     if (contracts.length === 0) {
       throw new Error("Murder requires at least one Crow contract.");
     }
+    assertUniqueTaskIds(contracts, ctx.state.crows);
     this.clearIdleCloseTimer(ctx);
     const allowOverlap = opts.allowFileOverlap ?? ctx.options.allowFileOverlap ?? false;
-    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
+    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap, ctx.state.workspaceDir);
     ctx.state.hygieneChecks.push(overlapCheck);
     if (!overlapCheck.passed) {
       this.store.saveRunState(ctx.state);
@@ -29488,7 +29590,7 @@ Then authenticate with \`agy acp --login\`.`);
     }
     ctx.state.status = "FORKING";
     this.store.saveRunState(ctx.state);
-    const crowTimeoutMs = opts.crowTimeoutMs ?? ctx.options.crowTimeoutMs ?? 240000;
+    const crowTimeoutMs = opts.crowTimeoutMs ?? ctx.options.crowTimeoutMs ?? 0;
     const newlyForked = [];
     for (const contract of contracts) {
       const crowId = contract.taskId;
@@ -29532,7 +29634,7 @@ Then authenticate with \`agy acp --login\`.`);
       ctx.activeCrowPromises.set(crow.taskId, p2);
     }
     if (opts.wait !== false) {
-      await this.waitMurder(runId, crowTimeoutMs + 1e4);
+      await this.waitMurder(runId, crowTimeoutMs > 0 ? crowTimeoutMs + 1e4 : undefined);
     }
     return ctx.state;
   }
@@ -29543,8 +29645,9 @@ Then authenticate with \`agy acp --login\`.`);
     if (contracts.length === 0) {
       throw new Error("Direct Murder requires at least one Crow contract.");
     }
+    assertUniqueTaskIds(contracts);
     const allowOverlap = options.allowFileOverlap ?? false;
-    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
+    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap, workspaceDir);
     if (!overlapCheck.passed) {
       throw new Error(overlapCheck.detail);
     }
@@ -29613,7 +29716,7 @@ Then authenticate with \`agy acp --login\`.`);
     this.activeRuns.set(runId, ctx);
     this.store.saveRunState(state);
     this.captureRunQuotaAsync(ctx, "before");
-    const crowTimeoutMs = options.crowTimeoutMs ?? 300000;
+    const crowTimeoutMs = options.crowTimeoutMs ?? 0;
     try {
       await client.start();
       const coldSessions = [];
@@ -29666,7 +29769,7 @@ Then authenticate with \`agy acp --login\`.`);
       }
       let done = false;
       if (params.wait !== false) {
-        const awaited = await this.waitMurder(runId, params.maxWaitMs ?? crowTimeoutMs + 1e4);
+        const awaited = await this.waitMurder(runId, params.maxWaitMs ?? (crowTimeoutMs > 0 ? crowTimeoutMs + 1e4 : undefined));
         done = awaited.done;
       }
       if (done && params.closeWhenDone) {
@@ -29682,31 +29785,49 @@ Then authenticate with \`agy acp --login\`.`);
       throw err;
     }
   }
-  async waitMurder(runId, maxWaitMs = 120000) {
+  async waitMurder(runId, maxWaitMs) {
     const ctx = this.activeRuns.get(runId);
     if (!ctx) {
       const saved = this.store.loadRunState(runId);
       if (!saved)
         throw new Error(`Unknown runId: ${runId}`);
+      saved.isLive = false;
       return { done: true, state: saved };
     }
     const pending = Array.from(ctx.activeCrowPromises.values());
     if (pending.length === 0) {
+      const allTerminal2 = ctx.state.crows.length > 0 && ctx.state.crows.every((c2) => isTerminalStatus(c2.status));
+      if (allTerminal2) {
+        this.finalizeRunStatus(ctx.state);
+        this.store.saveRunState(ctx.state);
+      }
       return { done: true, state: ctx.state };
+    }
+    if (maxWaitMs !== undefined && maxWaitMs <= 0) {
+      const allTerminal2 = ctx.state.crows.every((c2) => isTerminalStatus(c2.status));
+      if (allTerminal2) {
+        this.finalizeRunStatus(ctx.state);
+        this.store.saveRunState(ctx.state);
+      }
+      return { done: allTerminal2, state: ctx.state };
     }
     let timedOut = false;
     let waitTimer;
     try {
-      await Promise.race([
-        Promise.allSettled(pending),
-        new Promise((resolve) => {
-          waitTimer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, maxWaitMs);
-          waitTimer.unref?.();
-        })
-      ]);
+      if (maxWaitMs !== undefined && Number.isFinite(maxWaitMs)) {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise((resolve) => {
+            waitTimer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, maxWaitMs);
+            waitTimer.unref?.();
+          })
+        ]);
+      } else {
+        await Promise.allSettled(pending);
+      }
     } finally {
       if (waitTimer)
         clearTimeout(waitTimer);
@@ -29880,7 +30001,7 @@ Then authenticate with \`agy acp --login\`.`);
     crow.status = "RUNNING";
     crow.lastActivity = ctx.state.executionMode === "direct-cold" ? "Executing direct cold Crow contract..." : "Executing post-fork Crow contract...";
     this.store.saveRunState(ctx.state);
-    const softWarnTimer = setTimeout(() => {
+    const softWarnTimer = ctx.state.executionMode === "scout-fork" ? setTimeout(() => {
       if (!isTerminalStatus(crow.status)) {
         ctx.state.hygieneChecks.push({
           law: 4,
@@ -29891,10 +30012,12 @@ Then authenticate with \`agy acp --login\`.`);
         });
         this.store.saveRunState(ctx.state);
       }
-    }, HOT_CACHE_TARGET_MS);
+    }, HOT_CACHE_TARGET_MS) : undefined;
+    softWarnTimer?.unref?.();
     try {
       const promptRes = await ctx.client.prompt(crow.acpSessionId, promptText, timeoutMs);
-      clearTimeout(softWarnTimer);
+      if (softWarnTimer)
+        clearTimeout(softWarnTimer);
       if (promptRes.usage && crow.telemetry.turns.length === 0) {
         recordUsage(crow, promptRes.usage);
       }
@@ -29906,8 +30029,12 @@ Then authenticate with \`agy acp --login\`.`);
       crow.durationMs = Date.now() - startedMs;
       crow.lastActivity = `${report.status}: ${report.result.slice(0, 96)}`;
     } catch (err) {
-      clearTimeout(softWarnTimer);
+      if (softWarnTimer)
+        clearTimeout(softWarnTimer);
       if (crow.status !== "CANCELLED") {
+        if (crow.acpSessionId) {
+          ctx.client.cancel(crow.acpSessionId);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         crow.status = "FAILED";
         crow.error = msg;
@@ -29979,7 +30106,9 @@ Then authenticate with \`agy acp --login\`.`);
         existing.updatedAt = now;
       }
       if (tc.locations?.length) {
-        for (const loc of tc.locations) {
+        const normalizedLocs = tc.locations.map(normalizeLocationPath);
+        existing.locations = Array.from(new Set([...existing.locations, ...normalizedLocs]));
+        for (const loc of normalizedLocs) {
           if (!session.touchedFiles.includes(loc)) {
             session.touchedFiles.push(loc);
           }
@@ -30037,6 +30166,25 @@ Then authenticate with \`agy acp --login\`.`);
     } else {
       state.status = "PARTIAL";
     }
+  }
+}
+function assertUniqueTaskIds(contracts, existingCrows = []) {
+  const seen = new Set(existingCrows.map((c2) => c2.taskId.trim().toLowerCase()));
+  const duplicates = [];
+  for (const contract of contracts) {
+    const trimmed = contract.taskId.trim();
+    if (!trimmed) {
+      throw new Error("Every Crow contract must declare a non-empty `taskId`.");
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) {
+      duplicates.push(trimmed);
+    } else {
+      seen.add(key);
+    }
+  }
+  if (duplicates.length > 0) {
+    throw new Error(`Duplicate Crow taskId(s) detected: ${Array.from(new Set(duplicates)).join(", ")}. Every Crow in a run must have a unique taskId (use e.g. CROW-01-RETRY for retries).`);
   }
 }
 function isTerminalRunStatus(status) {
@@ -30253,7 +30401,7 @@ function createCrowdControlMcpServer(options) {
       sandbox: exports_external.boolean().optional().describe("Run `agy acp` with `--sandbox`."),
       dangerouslySkipPermissions: exports_external.boolean().optional().describe("Pass `--dangerously-skip-permissions` to `agy acp` (sandbox/disposable environments only)."),
       agent: exports_external.string().optional().describe("Optional custom agent name (`--agent`)."),
-      scoutTimeoutMs: exports_external.number().int().positive().optional().describe("Scout warmup timeout in ms (default 180000).")
+      scoutTimeoutMs: exports_external.number().int().min(0).optional().describe("Scout warmup timeout in ms (default 180000; pass 0 for unlimited on large repos).")
     },
     _meta: INLINE_UI_META
   }, async (args) => {
@@ -30324,11 +30472,12 @@ Scout is warm. Immediately call \`crowd_control_fork_murder\` with runId="${run.
       runId: exports_external.string().describe("Run ID returned by `crowd_control_scout`."),
       crows: exports_external.array(crowContractSchema).min(1).describe("Parallel Crow delegation contracts."),
       wait: exports_external.boolean().default(true).describe("If true, await completion up to `maxWaitMs`; if false, return immediately so the user can watch live in the Murder Monitor and Master can call `crowd_control_wait_murder`."),
-      maxWaitMs: exports_external.number().int().positive().default(120000).describe("Maximum ms to block when wait=true before returning an interim checkpoint (default 120000)."),
+      maxWaitMs: exports_external.number().int().min(0).max(150000).default(120000).describe("Maximum ms to block when wait=true before returning an interim checkpoint (default 120000, max 150000; Crows keep running uninterrupted with NO hard timeout)."),
+      closeWhenDone: exports_external.boolean().default(false).describe("Close the underlying ACP process once all Crows finish (keep false if you still plan to fork a Verifier Crow from the same Scout)."),
       allowFileOverlap: exports_external.boolean().default(false).describe("Override disjoint file ownership check (keep false unless isolated).")
     },
     _meta: INLINE_UI_META
-  }, async ({ runId, crows, wait, maxWaitMs, allowFileOverlap }) => {
+  }, async ({ runId, crows, wait, maxWaitMs, closeWhenDone, allowFileOverlap }) => {
     await orchestrator.forkMurder(runId, crows, {
       wait: false,
       allowFileOverlap
@@ -30340,9 +30489,13 @@ Scout is warm. Immediately call \`crowd_control_fork_murder\` with runId="${run.
       done = awaited.done;
       run = awaited.state;
     }
+    if (done && closeWhenDone) {
+      await orchestrator.closeRun(runId);
+      run = orchestrator.getRunState(runId) ?? run;
+    }
     const suffix = done ? `
 All Crows reached terminal state. Inspect reports above and verify before integrating.` : `
-Murder is running live. Watch progress in the Murder Monitor side panel or call \`crowd_control_wait_murder\` with runId="${runId}".`;
+Murder is running live with NO hard Crow timeout. Watch progress in the Murder Monitor side panel, and schedule a 4-minute cache-warm wakeup (\`schedule({ DurationSeconds: 240, Prompt: "Check Murder progress for run ${runId} via crowd_control_wait_murder({ runId: '${runId}', maxWaitMs: 0 })" })\` — always use 240s / 4 minutes, never 120s).`;
     return {
       content: [{ type: "text", text: `${summarizeRunForMaster(run)}${suffix}` }],
       structuredContent: {
@@ -30365,7 +30518,7 @@ Murder is running live. Watch progress in the Murder Monitor side panel or call 
       sharedFiles: exports_external.array(exports_external.string()).optional().describe("Shared reference files each cold Crow should inspect as needed."),
       crows: exports_external.array(crowContractSchema).min(1).describe("Parallel Crow delegation contracts."),
       wait: exports_external.boolean().default(true),
-      maxWaitMs: exports_external.number().int().positive().default(180000),
+      maxWaitMs: exports_external.number().int().min(0).max(150000).default(120000).describe("Maximum ms to block when wait=true before returning an interim checkpoint (default 120000, max 150000; pass 0 for instant check)."),
       closeWhenDone: exports_external.boolean().default(true),
       allowFileOverlap: exports_external.boolean().default(false),
       sandbox: exports_external.boolean().optional(),
@@ -30398,7 +30551,7 @@ Murder is running live. Watch progress in the Murder Monitor side panel or call 
     });
     const suffix = done ? `
 All direct cold Crows reached terminal state. Inspect reports above and verify before integrating.` : `
-Direct cold Murder is running live. Watch progress in Murder Monitor or call \`crowd_control_wait_murder\` with runId="${run.runId}".`;
+Direct cold Murder is running live with NO hard Crow timeout. Watch progress in Murder Monitor, and schedule a 4-minute cache-warm wakeup (\`schedule({ DurationSeconds: 240, Prompt: "Check Murder progress for run ${run.runId} via crowd_control_wait_murder({ runId: '${run.runId}', maxWaitMs: 0 })" })\` — always use 240s / 4 minutes, never 120s).`;
     return {
       content: [{ type: "text", text: `${summarizeRunForMaster(run)}${suffix}` }],
       structuredContent: {
@@ -30413,7 +30566,7 @@ Direct cold Murder is running live. Watch progress in Murder Monitor or call \`c
     description: "Wait for running Crows in a Murder to finish (up to `maxWaitMs`) and return compact Canonical Crow Output Contracts + Turn-1 KV cache telemetry.",
     inputSchema: {
       runId: exports_external.string().describe("Active run ID."),
-      maxWaitMs: exports_external.number().int().positive().default(120000),
+      maxWaitMs: exports_external.number().int().min(0).max(150000).default(120000).describe("Wait window in ms (pass `0` for an instant non-blocking progress check on 4-minute `schedule` wakeups; default 120000, max 150000)."),
       closeWhenDone: exports_external.boolean().default(false).describe("Close the underlying ACP process once all Crows finish (keep false if you still plan to fork a Verifier Crow from the same Scout).")
     },
     _meta: INLINE_UI_META
@@ -30422,12 +30575,14 @@ Direct cold Murder is running live. Watch progress in Murder Monitor or call \`c
     if (done && closeWhenDone) {
       await orchestrator.closeRun(runId);
     }
+    const waitHint = done ? "" : `
+Next: Schedule a 4-minute cache-warm wakeup (\`schedule({ DurationSeconds: 240, Prompt: "Check Murder progress for run ${runId} via crowd_control_wait_murder({ runId: '${runId}', maxWaitMs: 0 })" })\` — always 240s / 4 minutes, never 120s) while Crows finish uninterrupted.`;
     return {
       content: [
         {
           type: "text",
           text: `${summarizeRunForMaster(run)}
-DONE: ${done}`
+DONE: ${done}${waitHint}`
         }
       ],
       structuredContent: {

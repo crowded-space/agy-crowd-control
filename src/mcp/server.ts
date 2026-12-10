@@ -286,7 +286,12 @@ export function createCrowdControlMcpServer(options?: {
           .optional()
           .describe("Pass `--dangerously-skip-permissions` to `agy acp` (sandbox/disposable environments only)."),
         agent: z.string().optional().describe("Optional custom agent name (`--agent`)."),
-        scoutTimeoutMs: z.number().int().positive().optional().describe("Scout warmup timeout in ms (default 180000)."),
+        scoutTimeoutMs: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Scout warmup timeout in ms (default 180000; pass 0 for unlimited on large repos)."),
       },
       _meta: INLINE_UI_META,
     },
@@ -381,9 +386,14 @@ export function createCrowdControlMcpServer(options?: {
         maxWaitMs: z
           .number()
           .int()
-          .positive()
+          .min(0)
+          .max(150_000)
           .default(120_000)
-          .describe("Maximum ms to block when wait=true before returning an interim checkpoint (default 120000)."),
+          .describe("Maximum ms to block when wait=true before returning an interim checkpoint (default 120000, max 150000; Crows keep running uninterrupted with NO hard timeout)."),
+        closeWhenDone: z
+          .boolean()
+          .default(false)
+          .describe("Close the underlying ACP process once all Crows finish (keep false if you still plan to fork a Verifier Crow from the same Scout)."),
         allowFileOverlap: z
           .boolean()
           .default(false)
@@ -391,7 +401,7 @@ export function createCrowdControlMcpServer(options?: {
       },
       _meta: INLINE_UI_META,
     },
-    async ({ runId, crows, wait, maxWaitMs, allowFileOverlap }) => {
+    async ({ runId, crows, wait, maxWaitMs, closeWhenDone, allowFileOverlap }) => {
       await orchestrator.forkMurder(runId, crows as CrowContract[], {
         wait: false,
         allowFileOverlap,
@@ -404,10 +414,14 @@ export function createCrowdControlMcpServer(options?: {
         done = awaited.done;
         run = awaited.state;
       }
+      if (done && closeWhenDone) {
+        await orchestrator.closeRun(runId);
+        run = orchestrator.getRunState(runId) ?? run;
+      }
 
       const suffix = done
         ? "\nAll Crows reached terminal state. Inspect reports above and verify before integrating."
-        : `\nMurder is running live. Watch progress in the Murder Monitor side panel or call \`crowd_control_wait_murder\` with runId="${runId}".`;
+        : `\nMurder is running live with NO hard Crow timeout. Watch progress in the Murder Monitor side panel, and schedule a 4-minute cache-warm wakeup (\`schedule({ DurationSeconds: 240, Prompt: "Check Murder progress for run ${runId} via crowd_control_wait_murder({ runId: '${runId}', maxWaitMs: 0 })" })\` — always use 240s / 4 minutes, never 120s).`;
 
       return {
         content: [{ type: "text", text: `${summarizeRunForMaster(run)}${suffix}` }],
@@ -444,7 +458,13 @@ export function createCrowdControlMcpServer(options?: {
           .describe("Shared reference files each cold Crow should inspect as needed."),
         crows: z.array(crowContractSchema).min(1).describe("Parallel Crow delegation contracts."),
         wait: z.boolean().default(true),
-        maxWaitMs: z.number().int().positive().default(180_000),
+        maxWaitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(150_000)
+          .default(120_000)
+          .describe("Maximum ms to block when wait=true before returning an interim checkpoint (default 120000, max 150000; pass 0 for instant check)."),
         closeWhenDone: z.boolean().default(true),
         allowFileOverlap: z.boolean().default(false),
         sandbox: z.boolean().optional(),
@@ -482,7 +502,7 @@ export function createCrowdControlMcpServer(options?: {
 
       const suffix = done
         ? "\nAll direct cold Crows reached terminal state. Inspect reports above and verify before integrating."
-        : `\nDirect cold Murder is running live. Watch progress in Murder Monitor or call \`crowd_control_wait_murder\` with runId="${run.runId}".`;
+        : `\nDirect cold Murder is running live with NO hard Crow timeout. Watch progress in Murder Monitor, and schedule a 4-minute cache-warm wakeup (\`schedule({ DurationSeconds: 240, Prompt: "Check Murder progress for run ${run.runId} via crowd_control_wait_murder({ runId: '${run.runId}', maxWaitMs: 0 })" })\` — always use 240s / 4 minutes, never 120s).`;
 
       return {
         content: [{ type: "text", text: `${summarizeRunForMaster(run)}${suffix}` }],
@@ -505,7 +525,13 @@ export function createCrowdControlMcpServer(options?: {
         "Wait for running Crows in a Murder to finish (up to `maxWaitMs`) and return compact Canonical Crow Output Contracts + Turn-1 KV cache telemetry.",
       inputSchema: {
         runId: z.string().describe("Active run ID."),
-        maxWaitMs: z.number().int().positive().default(120_000),
+        maxWaitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(150_000)
+          .default(120_000)
+          .describe("Wait window in ms (pass `0` for an instant non-blocking progress check on 4-minute `schedule` wakeups; default 120000, max 150000)."),
         closeWhenDone: z
           .boolean()
           .default(false)
@@ -519,11 +545,15 @@ export function createCrowdControlMcpServer(options?: {
         await orchestrator.closeRun(runId);
       }
 
+      const waitHint = done
+        ? ""
+        : `\nNext: Schedule a 4-minute cache-warm wakeup (\`schedule({ DurationSeconds: 240, Prompt: "Check Murder progress for run ${runId} via crowd_control_wait_murder({ runId: '${runId}', maxWaitMs: 0 })" })\` — always 240s / 4 minutes, never 120s) while Crows finish uninterrupted.`;
+
       return {
         content: [
           {
             type: "text",
-            text: `${summarizeRunForMaster(run)}\nDONE: ${done}`,
+            text: `${summarizeRunForMaster(run)}\nDONE: ${done}${waitHint}`,
           },
         ],
         structuredContent: {

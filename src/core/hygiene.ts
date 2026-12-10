@@ -12,6 +12,39 @@ import {
 
 export const HOT_CACHE_TARGET_MS = 180_000; // 3 minutes (Law #4)
 export const HOT_CACHE_CLIFF_MS = 300_000; // ~5 minutes (Gemini 4 in-memory cliff)
+export const MASTER_CACHE_WAKE_SECONDS = 240; // 4 minutes (optimal schedule wakeup < 5m cliff)
+
+const QUOTA_EXHAUSTED_BANNER_RE =
+  /(?:individual\s+quota\s+reached|quota\s+(?:reached|exceeded|exhausted)|rate[- ]limit\s+(?:reached|exceeded)|RESOURCE_EXHAUSTED)/i;
+
+export function extractQuotaBannerLine(text: string): string | null {
+  if (!QUOTA_EXHAUSTED_BANNER_RE.test(text)) return null;
+  const line = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => QUOTA_EXHAUSTED_BANNER_RE.test(l));
+  return line ?? "Plan quota / rate limit exhausted before completion.";
+}
+
+export function parseScoutReadiness(rawText: string): { status: "READY" | "BLOCKED"; reason?: string } {
+  const text = rawText.trim();
+  const quotaBanner = extractQuotaBannerLine(text);
+  const matches = Array.from(text.matchAll(/(?:^|\r?\n)\s*(?:\*\*)?SCOUT_STATUS(?:\*\*)?:\s*([A-Z_]+)/gi));
+  const lastStatus = matches.length > 0 ? matches[matches.length - 1][1].toUpperCase() : null;
+
+  if (lastStatus === "BLOCKED") {
+    const riskMatch = text.match(/(?:^|\r?\n)\s*(?:\*\*)?RISKS_OR_GAPS(?:\*\*)?:\s*(?:\r?\n)?([^\r\n]+)/i);
+    const reason = riskMatch?.[1]?.replace(/^\s*[-*•]\s+/, "").trim();
+    return {
+      status: "BLOCKED",
+      reason: reason && reason.toUpperCase() !== "NONE" ? reason : "Scout reported SCOUT_STATUS: BLOCKED.",
+    };
+  }
+  if (lastStatus !== "READY" && quotaBanner) {
+    return { status: "BLOCKED", reason: `Quota exhausted during Scout warmup: ${quotaBanner}` };
+  }
+  return { status: "READY" };
+}
 
 export interface ParsedProfileSpec {
   rawProfile: string;
@@ -359,32 +392,68 @@ export function checkScoutPrefixHygiene(scoutPrompt: string, hasBenchmarkSalt: b
   };
 }
 
+function normalizeOwnedPath(rawFile: string, workspaceDir?: string): string {
+  const trimmed = rawFile.trim();
+  if (!trimmed) return "";
+  const resolved =
+    workspaceDir && !path.isAbsolute(trimmed)
+      ? path.resolve(workspaceDir, trimmed)
+      : path.normalize(trimmed);
+  const slashed = resolved.replace(/\\/g, "/").replace(/\/+$/, "");
+  return slashed.toLowerCase();
+}
+
 /**
  * Validate disjoint file ownership across parallel execution Crows.
+ * Handles deduplication within a single Crow, resolves relative vs. absolute paths
+ * against `workspaceDir`, and detects parent-directory vs. child-file overlaps.
  */
 export function checkDisjointFileOwnership(
   crows: CrowContract[],
   allowFileOverlap = false,
+  workspaceDir?: string,
 ): HygieneCheckResult {
-  const ownerMap = new Map<string, string[]>();
+  const entries: Array<{ taskId: string; raw: string; norm: string }> = [];
 
   for (const crow of crows) {
     if (crow.isVerifier) continue;
+    const seenForCrow = new Set<string>();
     for (const rawFile of crow.ownedFiles) {
-      const normalized = path.normalize(rawFile).replace(/\\/g, "/").toLowerCase();
-      const list = ownerMap.get(normalized) ?? [];
-      list.push(crow.taskId);
-      ownerMap.set(normalized, list);
+      const norm = normalizeOwnedPath(rawFile, workspaceDir);
+      if (!norm || seenForCrow.has(norm)) continue;
+      seenForCrow.add(norm);
+      entries.push({ taskId: crow.taskId, raw: rawFile.trim(), norm });
     }
   }
 
-  const conflicts: string[] = [];
+  const conflictSet = new Set<string>();
+  const ownerMap = new Map<string, string[]>();
+  for (const e of entries) {
+    const list = ownerMap.get(e.norm) ?? [];
+    list.push(e.taskId);
+    ownerMap.set(e.norm, list);
+  }
   for (const [file, owners] of ownerMap.entries()) {
     if (owners.length > 1) {
-      conflicts.push(`${file} (${owners.join(", ")})`);
+      conflictSet.add(`${file} (${owners.join(", ")})`);
     }
   }
 
+  // Detect parent-directory vs. child-file overlaps across distinct Crows
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      const a = entries[i];
+      const b = entries[j];
+      if (a.taskId === b.taskId || a.norm === b.norm) continue;
+      if (b.norm.startsWith(`${a.norm}/`)) {
+        conflictSet.add(`${a.raw} (${a.taskId}) overlaps ${b.raw} (${b.taskId})`);
+      } else if (a.norm.startsWith(`${b.norm}/`)) {
+        conflictSet.add(`${b.raw} (${b.taskId}) overlaps ${a.raw} (${a.taskId})`);
+      }
+    }
+  }
+
+  const conflicts = Array.from(conflictSet);
   if (conflicts.length > 0) {
     return {
       law: 5,
@@ -436,8 +505,14 @@ export function checkModelParity(
   };
 }
 
+const CROW_CONTRACT_KEYS =
+  "STATUS|TASK_ID|RESULT|ARTIFACTS|KEY_FINDINGS|ASSUMPTIONS|RISKS_OR_GAPS|VERIFICATION|PROVENANCE|NEXT_ACTION";
+
 /**
  * Parse the Canonical Crow Output Contract from a Crow's final text response.
+ * Anchors `STATUS:` at line start, strips markdown bold wrappers, supports
+ * `-`/`*`/`•`/`1.` bullets and multiline fields, detects quota exhaustion banners,
+ * and never silently treats empty/contract-less output as COMPLETED.
  */
 export function parseCanonicalCrowReport(
   rawText: string,
@@ -445,72 +520,114 @@ export function parseCanonicalCrowReport(
 ): CanonicalCrowReport {
   const text = rawText.trim();
 
-  // Prefer the last STATUS: block if multiple appear
-  const statusIdx = text.lastIndexOf("STATUS:");
-  const block = statusIdx >= 0 ? text.slice(statusIdx) : text;
-  const cleaned = block.replace(/```[a-z]*\r?\n?/gi, "").trim();
+  // Prefer the last line-anchored STATUS: block (never match EXIT_STATUS:, HTTP_STATUS:, etc.)
+  const statusMatches = Array.from(
+    text.matchAll(/(?:^|\r?\n)\s*(?:\*\*)?STATUS(?:\*\*)?:\s*/gi),
+  );
+  const lastStatusMatch = statusMatches.length > 0 ? statusMatches[statusMatches.length - 1] : null;
+  const statusIdx = lastStatusMatch?.index ?? -1;
+  const block = statusIdx >= 0 ? text.slice(statusIdx).replace(/^\r?\n/, "") : text;
+  const cleaned = block
+    .replace(/```[a-z]*\r?\n?/gi, "")
+    .replace(/\*\*([A-Z_]+):\*\*/g, "$1:")
+    .replace(/\*\*([A-Z_]+)\*\*:/g, "$1:")
+    .trim();
+
+  const extractFieldBody = (key: string): string | undefined => {
+    const re = new RegExp(
+      `(?:^|\\r?\\n)\\s*${key}:[ \\t]*([\\s\\S]*?)(?=(?:\\r?\\n\\s*(?:${CROW_CONTRACT_KEYS}):)|$)`,
+      "i",
+    );
+    const m = cleaned.match(re);
+    if (!m) return undefined;
+    const val = m[1].trim();
+    return val || undefined;
+  };
 
   const extractSingle = (key: string): string | undefined => {
-    const re = new RegExp(`^${key}:\\s*(.*)$`, "mi");
-    const m = cleaned.match(re);
-    return m ? m[1].trim() : undefined;
+    const body = extractFieldBody(key);
+    if (!body) return undefined;
+    return body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(" ");
   };
 
   const extractBullets = (key: string): string[] => {
-    const re = new RegExp(
-      `^${key}:\\s*(?:\\r?\\n)((?:\\s*-\\s+.*(?:\\r?\\n|$))+)`,
-      "mi",
-    );
-    const m = cleaned.match(re);
-    if (m) {
-      return m[1]
-        .split(/\r?\n/)
-        .map((line) => line.replace(/^\s*-\s+/, "").trim())
-        .filter((v) => v && v.toUpperCase() !== "NONE");
+    const body = extractFieldBody(key);
+    if (!body) return [];
+    const lines = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const items: string[] = [];
+    for (const line of lines) {
+      const stripped = line.replace(/^(?:[-*•]|\d+[.)])\s+/, "").trim();
+      if (!stripped || stripped.toUpperCase() === "NONE") continue;
+      items.push(stripped);
     }
-    const inline = extractSingle(key);
-    if (inline && inline.toUpperCase() !== "NONE") {
-      return [inline];
-    }
-    return [];
+    return items;
   };
 
-  const rawStatus = (extractSingle("STATUS") ?? "").toUpperCase();
+  const rawStatusToken = (extractSingle("STATUS") ?? "").split(/\s+/)[0]?.toUpperCase() ?? "";
   const validStatuses: CanonicalStatus[] = ["COMPLETED", "BLOCKED", "FAILED", "PARTIAL"];
-  const status: CanonicalStatus = validStatuses.includes(rawStatus as CanonicalStatus)
-    ? (rawStatus as CanonicalStatus)
-    : statusIdx >= 0
-      ? "PARTIAL"
-      : "COMPLETED";
+  const hasValidStatus = statusIdx >= 0 && validStatuses.includes(rawStatusToken as CanonicalStatus);
+  const quotaBanner = !hasValidStatus ? extractQuotaBannerLine(text) : null;
 
-  const rawVerif = (extractSingle("VERIFICATION") ?? "NOT_RUN").toUpperCase();
+  const status: CanonicalStatus = hasValidStatus
+    ? (rawStatusToken as CanonicalStatus)
+    : quotaBanner
+      ? "BLOCKED"
+      : !text
+        ? "FAILED"
+        : "PARTIAL";
+
+  const rawVerifToken = (extractSingle("VERIFICATION") ?? "NOT_RUN").split(/\s+/)[0]?.toUpperCase() ?? "NOT_RUN";
   const validVerifs: VerificationStatus[] = ["PASSED", "FAILED", "NOT_RUN"];
-  const verification: VerificationStatus = validVerifs.includes(rawVerif as VerificationStatus)
-    ? (rawVerif as VerificationStatus)
+  const verification: VerificationStatus = validVerifs.includes(rawVerifToken as VerificationStatus)
+    ? (rawVerifToken as VerificationStatus)
     : "NOT_RUN";
 
-  const artifactsRaw = extractSingle("ARTIFACTS");
-  const artifacts =
-    artifactsRaw && artifactsRaw.toUpperCase() !== "NONE"
-      ? artifactsRaw
-          .split(/[,\n]/)
-          .map((s) => s.replace(/^-\s*/, "").trim())
-          .filter(Boolean)
-      : extractBullets("ARTIFACTS");
+  const artifactsBody = extractFieldBody("ARTIFACTS");
+  const artifacts = artifactsBody
+    ? artifactsBody
+        .split(/\r?\n/)
+        .flatMap((line) => {
+          const clean = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "").trim();
+          if (!clean || clean.toUpperCase() === "NONE") return [];
+          return clean.split(",").map((s) => s.trim()).filter((s) => s && s.toUpperCase() !== "NONE");
+        })
+    : [];
 
-  const provenanceRaw = extractSingle("PROVENANCE");
-  const provenance =
-    provenanceRaw && provenanceRaw.toUpperCase() !== "NONE"
-      ? provenanceRaw
-          .split(/[,\n]/)
-          .map((s) => s.replace(/^-\s*/, "").trim())
-          .filter(Boolean)
-      : extractBullets("PROVENANCE");
+  const provenanceBody = extractFieldBody("PROVENANCE");
+  const provenance = provenanceBody
+    ? provenanceBody
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "").trim())
+        .filter((s) => s && s.toUpperCase() !== "NONE")
+    : [];
 
   const taskId = extractSingle("TASK_ID") || fallbackTaskId;
+  const parsedResult = extractSingle("RESULT");
   const result =
-    extractSingle("RESULT") ||
-    (text.length > 320 ? `${text.slice(0, 317)}...` : text || "No output returned.");
+    parsedResult ||
+    (quotaBanner
+      ? `Quota exhausted: ${quotaBanner}`
+      : text.length > 320
+        ? `${text.slice(0, 317)}...`
+        : text || "No output returned.");
+
+  const risks = extractBullets("RISKS_OR_GAPS");
+  if (quotaBanner && !risks.some((r) => QUOTA_EXHAUSTED_BANNER_RE.test(r))) {
+    risks.push(`Execution halted by plan quota limit: ${quotaBanner}`);
+  } else if (!hasValidStatus) {
+    risks.push(
+      !text
+        ? "Crow returned empty output without a Canonical Crow Output Contract."
+        : "Crow omitted a valid Canonical Crow Output Contract (STATUS: block); inspect transcript before accepting.",
+    );
+  }
 
   return {
     status,
@@ -519,10 +636,12 @@ export function parseCanonicalCrowReport(
     artifacts,
     keyFindings: extractBullets("KEY_FINDINGS"),
     assumptions: extractBullets("ASSUMPTIONS"),
-    risksOrGaps: extractBullets("RISKS_OR_GAPS"),
+    risksOrGaps: risks,
     verification,
     provenance,
-    nextAction: extractSingle("NEXT_ACTION") || "NONE",
-    parsedCleanly: statusIdx >= 0 && Boolean(extractSingle("RESULT")),
+    nextAction:
+      extractSingle("NEXT_ACTION") ||
+      (quotaBanner ? "Wait for quota reset and re-dispatch." : !hasValidStatus ? "Inspect transcript and verify output." : "NONE"),
+    parsedCleanly: !quotaBanner && hasValidStatus && Boolean(parsedResult),
   };
 }

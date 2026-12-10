@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { normalizeLocationPath } from "../src/core/acp-client.js";
 import { isVersionAtLeast, isWindowsShellShim, resolveCommandOnPath } from "../src/core/env.js";
 import {
   buildScoutPrompt,
@@ -13,6 +14,7 @@ import {
   checkScoutPrefixHygiene,
   parseCanonicalCrowReport,
   parseProfileSpec,
+  parseScoutReadiness,
 } from "../src/core/hygiene.js";
 import { MurderOrchestrator } from "../src/core/orchestrator.js";
 import { RunStore } from "../src/core/run-store.js";
@@ -174,6 +176,122 @@ NEXT_ACTION: NONE
     expect(parsed.assumptions).toEqual([]);
     expect(parsed.risksOrGaps).toEqual(["Redis cluster mode not tested locally"]);
     expect(parsed.verification).toBe("PASSED");
+  });
+
+  test("hardens Crow & Scout parsers against empty output, quota banners, bold keys, EXIT_STATUS substrings, and comma prose", () => {
+    // Empty output must NEVER default to COMPLETED
+    const empty = parseCanonicalCrowReport("", "CROW-EMPTY");
+    expect(empty.status).toBe("FAILED");
+    expect(empty.parsedCleanly).toBe(false);
+
+    // Unstructured prose without STATUS: defaults to PARTIAL (not COMPLETED)
+    const prose = parseCanonicalCrowReport("I looked at a few files and stopped.", "CROW-PROSE");
+    expect(prose.status).toBe("PARTIAL");
+    expect(prose.parsedCleanly).toBe(false);
+
+    // Quota exhaustion banner maps to BLOCKED
+    const quota = parseCanonicalCrowReport(
+      "Working...\n⚠ Individual quota reached for Gemini models. Resets in 2h46m.",
+      "CROW-Q",
+    );
+    expect(quota.status).toBe("BLOCKED");
+    expect(quota.parsedCleanly).toBe(false);
+    expect(quota.result).toContain("Quota exhausted");
+
+    // Bold keys, * / 1. bullets, EXIT_STATUS: later in text, and comma-containing provenance prose
+    const tricky = [
+      "**STATUS:** COMPLETED",
+      "**TASK_ID:** CROW-TRICKY",
+      "**RESULT:** Refactored auth middleware cleanly.",
+      "**ARTIFACTS:** src/auth.ts, tests/auth.test.ts",
+      "**KEY_FINDINGS:**",
+      "* Preserved token expiry check",
+      "1. Added retry header",
+      "**VERIFICATION:** PASSED",
+      "**PROVENANCE:** bun test (12 pass, 0 fail); EXIT_STATUS: 0",
+      "**NEXT_ACTION:** NONE",
+    ].join("\n");
+    const parsed = parseCanonicalCrowReport(tricky, "FALLBACK");
+    expect(parsed.parsedCleanly).toBe(true);
+    expect(parsed.status).toBe("COMPLETED");
+    expect(parsed.taskId).toBe("CROW-TRICKY");
+    expect(parsed.keyFindings).toEqual(["Preserved token expiry check", "Added retry header"]);
+    expect(parsed.provenance).toEqual(["bun test (12 pass, 0 fail); EXIT_STATUS: 0"]);
+
+    expect(parseScoutReadiness("SCOUT_STATUS: BLOCKED\nRISKS_OR_GAPS:\n- Missing plan.md").status).toBe("BLOCKED");
+    expect(parseScoutReadiness("⚠ Individual quota reached.").status).toBe("BLOCKED");
+    expect(parseScoutReadiness("SCOUT_STATUS: READY").status).toBe("READY");
+  });
+
+  test("normalizes Windows paths and hardens disjoint ownership against self-duplicates, abs/rel aliases, and directory prefixes", () => {
+    expect(normalizeLocationPath("c:\\Users\\Asus\\repo\\src\\a.ts")).toBe("C:/Users/Asus/repo/src/a.ts");
+    expect(normalizeLocationPath("/C:/Users/Asus/repo/src/a.ts")).toBe("C:/Users/Asus/repo/src/a.ts");
+    expect(normalizeLocationPath("file:///c:/Users/Asus/repo/src/a.ts")).toBe("C:/Users/Asus/repo/src/a.ts");
+    expect(normalizeLocationPath("src\\core\\index.ts")).toBe("src/core/index.ts");
+
+    // Self-duplicate inside one Crow must NOT false-positive
+    const selfDup = checkDisjointFileOwnership([
+      {
+        taskId: "CROW-01",
+        roleTitle: "A",
+        goal: "Edit",
+        ownedFiles: ["src/a.ts", "./src/a.ts"],
+        instructions: ["Edit"],
+        successCriteria: ["Done"],
+      },
+    ]);
+    expect(selfDup.passed).toBe(true);
+
+    // Relative vs absolute path overlap must be caught when workspaceDir is provided
+    const ws = path.resolve(os.tmpdir(), "cc-ws-check");
+    const relAbs = checkDisjointFileOwnership(
+      [
+        {
+          taskId: "CROW-01",
+          roleTitle: "A",
+          goal: "Edit",
+          ownedFiles: ["src/shared.ts"],
+          instructions: ["Edit"],
+          successCriteria: ["Done"],
+        },
+        {
+          taskId: "CROW-02",
+          roleTitle: "B",
+          goal: "Edit",
+          ownedFiles: [path.join(ws, "src", "shared.ts")],
+          instructions: ["Edit"],
+          successCriteria: ["Done"],
+        },
+      ],
+      false,
+      ws,
+    );
+    expect(relAbs.passed).toBe(false);
+
+    // Directory vs child-file overlap must be caught
+    const dirOverlap = checkDisjointFileOwnership(
+      [
+        {
+          taskId: "CROW-01",
+          roleTitle: "A",
+          goal: "Edit dir",
+          ownedFiles: ["src/auth"],
+          instructions: ["Edit"],
+          successCriteria: ["Done"],
+        },
+        {
+          taskId: "CROW-02",
+          roleTitle: "B",
+          goal: "Edit child",
+          ownedFiles: ["src/auth/jwt.ts"],
+          instructions: ["Edit"],
+          successCriteria: ["Done"],
+        },
+      ],
+      false,
+      ws,
+    );
+    expect(dirOverlap.passed).toBe(false);
   });
 });
 
@@ -555,7 +673,42 @@ describe("MCP-to-ACP Server, Murder Monitor MCP App & Recursion Guard", () => {
       expect(coldStructured.run.crows).toHaveLength(2);
       expect(coldStructured.run.crows[0].telemetry.turn1CacheHitPct).toBe(0);
 
-      // 7. Clean Phase F teardown via `crowd_control_close` preserves COMPLETED and marks isLive=false
+      // 7. `crowd_control_wait_murder` accepts maxWaitMs: 0 for non-blocking schedule wakeups
+      const waitZeroRes = await client.callTool({
+        name: "crowd_control_wait_murder",
+        arguments: { runId, maxWaitMs: 0 },
+      });
+      expect(waitZeroRes.isError).toBeFalsy();
+      expect((waitZeroRes.structuredContent as { done: boolean }).done).toBe(true);
+
+      // Duplicate taskId rejection on same run
+      await expect(
+        orchestrator.forkMurder(runId, [
+          {
+            taskId: "CROW-MCP-1",
+            roleTitle: "Dup Crow",
+            goal: "Duplicate",
+            ownedFiles: ["src/other.ts"],
+            instructions: ["Do"],
+            successCriteria: ["Done"],
+          },
+        ]),
+      ).rejects.toThrow(/Duplicate Crow taskId/i);
+
+      // Scout BLOCKED status throws cleanly instead of proceeding to SCOUT_READY
+      await expect(
+        orchestrator.startScout(
+          {
+            workspaceDir: tmpWork,
+            scopeSummary: "BLOCKED_SCOUT_TEST: missing critical files",
+            targetFiles: ["missing.md"],
+          },
+          { profile: "Hydrogen;High" },
+          { agyCommand: process.execPath, agyArgs: ["run", MOCK_ACP_SCRIPT] },
+        ),
+      ).rejects.toThrow(/Critical spec file missing/i);
+
+      // 8. Clean Phase F teardown via `crowd_control_close` preserves COMPLETED and marks isLive=false
       expect(orchestrator.getRunState(runId)?.isLive).toBe(true);
       const closeRes = await client.callTool({
         name: "crowd_control_close",

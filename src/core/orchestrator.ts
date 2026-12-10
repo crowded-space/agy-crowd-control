@@ -1,6 +1,11 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
-import { AcpClient, type AcpSessionUpdateEvent, type AcpUsageSnapshot } from "./acp-client.js";
+import {
+  AcpClient,
+  normalizeLocationPath,
+  type AcpSessionUpdateEvent,
+  type AcpUsageSnapshot,
+} from "./acp-client.js";
 import { findAgyBinary, getDefaultDataDir, getInstallCommand } from "./env.js";
 import { fetchLiveQuota } from "./quota.js";
 import {
@@ -13,6 +18,7 @@ import {
   HOT_CACHE_CLIFF_MS,
   HOT_CACHE_TARGET_MS,
   parseCanonicalCrowReport,
+  parseScoutReadiness,
 } from "./hygiene.js";
 import { RunStore, type RunSummaryItem } from "./run-store.js";
 import {
@@ -270,6 +276,23 @@ export class MurderOrchestrator {
         recordUsage(scoutState, promptRes.usage);
       }
 
+      this.store.flushRun(runId);
+      const scoutTranscript = this.store.readTranscript(runId, "scout");
+      const readiness = parseScoutReadiness(scoutTranscript);
+      if (readiness.status === "BLOCKED") {
+        const msg = readiness.reason ?? "Scout reported BLOCKED during warmup.";
+        scoutState.status = "BLOCKED";
+        scoutState.error = msg;
+        scoutState.completedAt = new Date().toISOString();
+        scoutState.durationMs = Date.now() - startedMs;
+        scoutState.lastActivity = `Blocked: ${msg.slice(0, 96)}`;
+        state.status = "FAILED";
+        state.error = msg;
+        this.store.saveRunState(state, { immediate: true });
+        await this.closeRun(runId);
+        throw new Error(msg);
+      }
+
       const nowMs = Date.now();
       scoutState.status = "COMPLETED";
       scoutState.completedAt = new Date(nowMs).toISOString();
@@ -318,10 +341,15 @@ export class MurderOrchestrator {
     if (contracts.length === 0) {
       throw new Error("Murder requires at least one Crow contract.");
     }
+    assertUniqueTaskIds(contracts, ctx.state.crows);
     this.clearIdleCloseTimer(ctx);
 
     const allowOverlap = opts.allowFileOverlap ?? ctx.options.allowFileOverlap ?? false;
-    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
+    const overlapCheck = checkDisjointFileOwnership(
+      contracts,
+      allowOverlap,
+      ctx.state.workspaceDir,
+    );
     ctx.state.hygieneChecks.push(overlapCheck);
     if (!overlapCheck.passed) {
       this.store.saveRunState(ctx.state);
@@ -345,7 +373,9 @@ export class MurderOrchestrator {
     ctx.state.status = "FORKING";
     this.store.saveRunState(ctx.state);
 
-    const crowTimeoutMs = opts.crowTimeoutMs ?? ctx.options.crowTimeoutMs ?? 240_000;
+    // Default crowTimeoutMs = 0 (unlimited): never hard-kill Crows mid-test on large repos.
+    // Law #4 still emits a 3-minute soft warning in scout-fork mode.
+    const crowTimeoutMs = opts.crowTimeoutMs ?? ctx.options.crowTimeoutMs ?? 0;
     const newlyForked: Array<{ crow: SessionState; contract: CrowContract }> = [];
 
     // 1. Fork all Crows immediately while Scout KV cache is hot
@@ -409,7 +439,7 @@ export class MurderOrchestrator {
     }
 
     if (opts.wait !== false) {
-      await this.waitMurder(runId, crowTimeoutMs + 10_000);
+      await this.waitMurder(runId, crowTimeoutMs > 0 ? crowTimeoutMs + 10_000 : undefined);
     }
 
     return ctx.state;
@@ -439,9 +469,10 @@ export class MurderOrchestrator {
     if (contracts.length === 0) {
       throw new Error("Direct Murder requires at least one Crow contract.");
     }
+    assertUniqueTaskIds(contracts);
 
     const allowOverlap = options.allowFileOverlap ?? false;
-    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap);
+    const overlapCheck = checkDisjointFileOwnership(contracts, allowOverlap, workspaceDir);
     if (!overlapCheck.passed) {
       throw new Error(overlapCheck.detail);
     }
@@ -520,7 +551,7 @@ export class MurderOrchestrator {
     this.store.saveRunState(state);
     this.captureRunQuotaAsync(ctx, "before");
 
-    const crowTimeoutMs = options.crowTimeoutMs ?? 300_000;
+    const crowTimeoutMs = options.crowTimeoutMs ?? 0;
 
     try {
       await client.start();
@@ -582,7 +613,10 @@ export class MurderOrchestrator {
 
       let done = false;
       if (params.wait !== false) {
-        const awaited = await this.waitMurder(runId, params.maxWaitMs ?? crowTimeoutMs + 10_000);
+        const awaited = await this.waitMurder(
+          runId,
+          params.maxWaitMs ?? (crowTimeoutMs > 0 ? crowTimeoutMs + 10_000 : undefined),
+        );
         done = awaited.done;
       }
 
@@ -603,33 +637,56 @@ export class MurderOrchestrator {
 
   /**
    * Wait for active Crows in a run (with optional maxWaitMs so MCP calls never hang past tool timeouts).
+   * - `maxWaitMs === 0`: instant non-blocking progress check (ideal for 4-minute `schedule` wakeups).
+   * - `maxWaitMs === undefined`: wait until all active Crows settle without an artificial timer.
+   * - `maxWaitMs > 0`: wait up to `maxWaitMs` before returning a live progress checkpoint.
    */
-  async waitMurder(runId: string, maxWaitMs = 120_000): Promise<{ done: boolean; state: MurderRunState }> {
+  async waitMurder(runId: string, maxWaitMs?: number): Promise<{ done: boolean; state: MurderRunState }> {
     const ctx = this.activeRuns.get(runId);
     if (!ctx) {
       const saved = this.store.loadRunState(runId);
       if (!saved) throw new Error(`Unknown runId: ${runId}`);
+      saved.isLive = false;
       return { done: true, state: saved };
     }
 
     const pending = Array.from(ctx.activeCrowPromises.values());
     if (pending.length === 0) {
+      const allTerminal =
+        ctx.state.crows.length > 0 && ctx.state.crows.every((c) => isTerminalStatus(c.status));
+      if (allTerminal) {
+        this.finalizeRunStatus(ctx.state);
+        this.store.saveRunState(ctx.state);
+      }
       return { done: true, state: ctx.state };
+    }
+
+    if (maxWaitMs !== undefined && maxWaitMs <= 0) {
+      const allTerminal = ctx.state.crows.every((c) => isTerminalStatus(c.status));
+      if (allTerminal) {
+        this.finalizeRunStatus(ctx.state);
+        this.store.saveRunState(ctx.state);
+      }
+      return { done: allTerminal, state: ctx.state };
     }
 
     let timedOut = false;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        Promise.allSettled(pending),
-        new Promise<void>((resolve) => {
-          waitTimer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, maxWaitMs);
-          waitTimer.unref?.();
-        }),
-      ]);
+      if (maxWaitMs !== undefined && Number.isFinite(maxWaitMs)) {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, maxWaitMs);
+            waitTimer.unref?.();
+          }),
+        ]);
+      } else {
+        await Promise.allSettled(pending);
+      }
     } finally {
       if (waitTimer) clearTimeout(waitTimer);
     }
@@ -848,23 +905,27 @@ export class MurderOrchestrator {
         : "Executing post-fork Crow contract...";
     this.store.saveRunState(ctx.state);
 
-    // Law #4 soft warning timer at 3 minutes
-    const softWarnTimer = setTimeout(() => {
-      if (!isTerminalStatus(crow.status)) {
-        ctx.state.hygieneChecks.push({
-          law: 4,
-          name: `3-Min Timebox (${crow.taskId})`,
-          passed: false,
-          severity: "warn",
-          detail: `${crow.taskId} exceeded the 3-minute target execution window; Master hot KV cache may risk eviction.`,
-        });
-        this.store.saveRunState(ctx.state);
-      }
-    }, HOT_CACHE_TARGET_MS);
+    // Law #4 soft warning timer at 3 minutes (only applies to scout-fork hot KV cache mode)
+    const softWarnTimer =
+      ctx.state.executionMode === "scout-fork"
+        ? setTimeout(() => {
+            if (!isTerminalStatus(crow.status)) {
+              ctx.state.hygieneChecks.push({
+                law: 4,
+                name: `3-Min Timebox (${crow.taskId})`,
+                passed: false,
+                severity: "warn",
+                detail: `${crow.taskId} exceeded the 3-minute target execution window; Master hot KV cache may risk eviction.`,
+              });
+              this.store.saveRunState(ctx.state);
+            }
+          }, HOT_CACHE_TARGET_MS)
+        : undefined;
+    softWarnTimer?.unref?.();
 
     try {
       const promptRes = await ctx.client.prompt(crow.acpSessionId!, promptText, timeoutMs);
-      clearTimeout(softWarnTimer);
+      if (softWarnTimer) clearTimeout(softWarnTimer);
 
       if (promptRes.usage && crow.telemetry.turns.length === 0) {
         recordUsage(crow, promptRes.usage);
@@ -878,8 +939,12 @@ export class MurderOrchestrator {
       crow.durationMs = Date.now() - startedMs;
       crow.lastActivity = `${report.status}: ${report.result.slice(0, 96)}`;
     } catch (err: unknown) {
-      clearTimeout(softWarnTimer);
+      if (softWarnTimer) clearTimeout(softWarnTimer);
       if ((crow.status as SessionState["status"]) !== "CANCELLED") {
+        // Send ACP session/cancel so a timed-out Crow never continues running as a ghost
+        if (crow.acpSessionId) {
+          ctx.client.cancel(crow.acpSessionId);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         crow.status = "FAILED";
         crow.error = msg;
@@ -956,7 +1021,9 @@ export class MurderOrchestrator {
       }
 
       if (tc.locations?.length) {
-        for (const loc of tc.locations) {
+        const normalizedLocs = tc.locations.map(normalizeLocationPath);
+        existing.locations = Array.from(new Set([...existing.locations, ...normalizedLocs]));
+        for (const loc of normalizedLocs) {
           if (!session.touchedFiles.includes(loc)) {
             session.touchedFiles.push(loc);
           }
@@ -1017,6 +1084,30 @@ export class MurderOrchestrator {
     } else {
       state.status = "PARTIAL";
     }
+  }
+}
+
+function assertUniqueTaskIds(contracts: CrowContract[], existingCrows: SessionState[] = []): void {
+  const seen = new Set<string>(existingCrows.map((c) => c.taskId.trim().toLowerCase()));
+  const duplicates: string[] = [];
+
+  for (const contract of contracts) {
+    const trimmed = contract.taskId.trim();
+    if (!trimmed) {
+      throw new Error("Every Crow contract must declare a non-empty `taskId`.");
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) {
+      duplicates.push(trimmed);
+    } else {
+      seen.add(key);
+    }
+  }
+
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Duplicate Crow taskId(s) detected: ${Array.from(new Set(duplicates)).join(", ")}. Every Crow in a run must have a unique taskId (use e.g. CROW-01-RETRY for retries).`,
+    );
   }
 }
 
