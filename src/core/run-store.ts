@@ -21,6 +21,7 @@ export interface RunSummaryItem {
   updatedAt: string;
   crowCount: number;
   avgTurn1CacheHitPct: number | null;
+  avgOverallCacheHitPct?: number | null;
   dashboardPath: string;
   isLive?: boolean;
 }
@@ -431,6 +432,14 @@ function buildRunSummaryItem(state: MurderRunState): RunSummaryItem {
       ? Number((hits.reduce((a, b) => a + b, 0) / hits.length).toFixed(1))
       : null;
 
+  const overallHits = state.crows
+    .map((c) => c.telemetry.overallCacheHitPct)
+    .filter((v): v is number => typeof v === "number");
+  const avgOverallHit =
+    overallHits.length > 0
+      ? Number((overallHits.reduce((a, b) => a + b, 0) / overallHits.length).toFixed(1))
+      : null;
+
   return {
     runId: state.runId,
     workspaceDir: state.workspaceDir,
@@ -440,6 +449,7 @@ function buildRunSummaryItem(state: MurderRunState): RunSummaryItem {
     updatedAt: state.updatedAt,
     crowCount: state.crows.length,
     avgTurn1CacheHitPct: avgHit,
+    avgOverallCacheHitPct: avgOverallHit,
     dashboardPath: state.dashboardPath,
   };
 }

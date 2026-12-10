@@ -91,6 +91,14 @@ function isLiveActiveRun(run: Pick<MurderRunState, "status" | "isLive"> | null |
   return Boolean(run && isActiveStatus(run.status) && run.isLive !== false);
 }
 
+function isStaleRun(run: Pick<MurderRunState, "status" | "isLive"> | null | undefined): boolean {
+  return Boolean(run && isActiveStatus(run.status) && run.isLive === false);
+}
+
+function isRunningSessionStatus(status: string): boolean {
+  return status === "WARMING" || status === "FORKED" || status === "RUNNING";
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -99,7 +107,7 @@ function escapeHtml(raw: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function pillClass(status: string): string {
+function pillClass(status: string, live = false): string {
   switch (status) {
     case "COMPLETED":
     case "SCOUT_READY":
@@ -110,7 +118,7 @@ function pillClass(status: string): string {
     case "SCOUTING":
     case "FORKING":
     case "MURDER_RUNNING":
-      return "cc-pill cc-pill-running";
+      return live ? "cc-pill cc-pill-running cc-pill-running-live" : "cc-pill cc-pill-running";
     case "BLOCKED":
     case "PARTIAL":
       return "cc-pill cc-pill-warn";
@@ -137,14 +145,47 @@ function shortRunStatus(status: string): string {
   }
 }
 
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+function workspaceBasename(workspaceDir?: string): string {
+  if (!workspaceDir) return "";
+  const cleaned = workspaceDir.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  const base = parts[parts.length - 1] ?? "";
+  return base.length > 18 ? `${base.slice(0, 16)}…` : base;
+}
+
 function formatRunOptionLabel(r: RunSummaryItem): string {
-  const shortStatus = shortRunStatus(r.status);
+  const statusTag = isStaleRun(r) ? "STALE" : shortRunStatus(r.status);
+  const ws = workspaceBasename(r.workspaceDir);
+  const d = r.createdAt ? new Date(r.createdAt) : null;
+  if (d && !Number.isNaN(d.getTime())) {
+    const mon = SHORT_MONTHS[d.getMonth()] ?? "";
+    const day = d.getDate();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const parts = [`${mon} ${day} ${hh}:${mm}`, ws || undefined, statusTag].filter(Boolean);
+    return parts.join(" · ");
+  }
   const m = r.runId.match(/^murder-\d{8}-(\d{2})(\d{2})\d{2}-([a-z0-9]+)$/i);
   if (m) {
-    return `${m[1]}:${m[2]} · ${m[3]} · ${shortStatus}`;
+    return [ `${m[1]}:${m[2]}`, ws || m[3], statusTag ].filter(Boolean).join(" · ");
   }
   const compactId = r.runId.length > 20 ? `${r.runId.slice(0, 17)}…` : r.runId;
-  return `${compactId} · ${shortStatus}`;
+  return `${compactId} · ${statusTag}`;
 }
 
 function formatDuration(ms?: number): string {
@@ -161,15 +202,23 @@ function formatDuration(ms?: number): string {
 
 function getLiveElapsedMs(session: SessionState, runIsLive: boolean): number | undefined {
   if (session.durationMs !== undefined) return session.durationMs;
-  const activeSession =
-    session.status === "RUNNING" || session.status === "WARMING" || session.status === "FORKED";
-  if (activeSession && runIsLive && session.startedAt) {
+  if (isRunningSessionStatus(session.status) && runIsLive && session.startedAt) {
     const startMs = Date.parse(session.startedAt);
     if (Number.isFinite(startMs)) {
       return Math.max(0, Date.now() - startMs);
     }
   }
   return undefined;
+}
+
+function getRunElapsedMs(run: MurderRunState): number | undefined {
+  const startMs = Date.parse(run.createdAt);
+  if (!Number.isFinite(startMs)) return undefined;
+  const endMs = isLiveActiveRun(run)
+    ? Date.now()
+    : Date.parse(run.updatedAt || run.createdAt);
+  if (!Number.isFinite(endMs)) return undefined;
+  return Math.max(0, endMs - startMs);
 }
 
 function formatNum(n: number): string {
@@ -661,6 +710,13 @@ function renderLiveClocksOnly(): void {
   }
 
   const runLive = isLiveActiveRun(run);
+  const runElapsedEl = document.querySelector<HTMLElement>(
+    `[data-run-elapsed="${CSS.escape(run.runId)}"]`,
+  );
+  if (runElapsedEl) {
+    runElapsedEl.textContent = formatDuration(getRunElapsedMs(run));
+  }
+
   const allSessions: SessionState[] = [run.scout, ...run.crows];
   for (const s of allSessions) {
     const el = document.querySelector<HTMLElement>(`[data-live-elapsed="${CSS.escape(s.id)}"]`);
@@ -693,10 +749,10 @@ function computeMainFingerprint(): string {
           isLive: state.activeRun.isLive,
           updatedAt: state.activeRun.updatedAt,
           error: state.activeRun.error ?? "",
-          scout: `${state.activeRun.scout.status}:${state.activeRun.scout.telemetry.totalInputTokens}:${state.activeRun.scout.telemetry.contextUsedTokens ?? 0}:${state.activeRun.scout.toolCalls.length}:${state.activeRun.scout.lastActivity ?? ""}`,
+          scout: `${state.activeRun.scout.status}:${state.activeRun.scout.error ?? ""}:${state.activeRun.scout.telemetry.totalInputTokens}:${state.activeRun.scout.telemetry.contextUsedTokens ?? 0}:${state.activeRun.scout.toolCalls.length}:${state.activeRun.scout.lastActivity ?? ""}`,
           crows: state.activeRun.crows.map(
             (c) =>
-              `${c.id}:${c.status}:${c.telemetry.totalInputTokens}:${c.telemetry.totalCacheReadTokens}:${c.telemetry.totalOutputTokens}:${c.telemetry.contextUsedTokens ?? 0}:${c.toolCalls.length}:${c.touchedFiles.length}:${c.lastActivity ?? ""}`,
+              `${c.id}:${c.status}:${c.error ?? ""}:${c.telemetry.totalInputTokens}:${c.telemetry.totalCacheReadTokens}:${c.telemetry.totalOutputTokens}:${c.telemetry.contextUsedTokens ?? 0}:${c.toolCalls.length}:${c.touchedFiles.length}:${c.lastActivity ?? ""}`,
           ),
           hygiene: state.activeRun.hygieneChecks.length,
         }
@@ -737,21 +793,29 @@ function renderSessionCard(run: MurderRunState, s: SessionState): string {
   const hiddenFileCount = Math.max(0, allFiles.length - visibleFiles.length);
 
   const runLive = isLiveActiveRun(run);
-  const running =
-    runLive && (s.status === "RUNNING" || s.status === "FORKED" || s.status === "WARMING");
+  const staleSession = isStaleRun(run) && isRunningSessionStatus(s.status);
+  const running = runLive && isRunningSessionStatus(s.status);
   const elapsedMs = getLiveElapsedMs(s, runLive);
   const ctxUsed = s.telemetry.contextUsedTokens;
   const ctxWin = s.telemetry.contextWindowTokens;
   const cancelConfirming = state.confirmingCancelKey === s.taskId;
+  const cardActivity =
+    (s.status === "FAILED" || s.status === "BLOCKED") && s.error
+      ? s.error
+      : s.lastActivity ?? s.report?.result ?? s.error ?? "Idle";
 
   return `
-    <div class="cc-card cc-card-clickable${selected}" data-card-peek="${escapeHtml(s.id)}">
+    <div class="cc-card cc-card-clickable${selected}" data-card-peek="${escapeHtml(s.id)}" tabindex="0" aria-label="Peek ${escapeHtml(s.taskId)} transcript">
       <div class="cc-card-top">
         <div>
           <div class="cc-card-id">${escapeHtml(s.taskId)}</div>
           <div class="cc-card-title">${escapeHtml(s.title)}</div>
         </div>
-        <span class="${pillClass(s.status)}">${escapeHtml(s.status)}</span>
+        ${
+          staleSession
+            ? `<span class="cc-pill cc-pill-warn" title="Orphaned session (no live ACP process)">STALE</span>`
+            : `<span class="${pillClass(s.status, running)}">${escapeHtml(s.status)}</span>`
+        }
       </div>
 
       ${
@@ -779,8 +843,8 @@ function renderSessionCard(run: MurderRunState, s: SessionState): string {
         <span>tools: ${s.toolCalls.length}</span>
       </div>
 
-      <div class="cc-activity" title="${escapeHtml(s.lastActivity ?? "")}">
-        ${escapeHtml(s.lastActivity ?? s.report?.result ?? "Idle")}
+      <div class="cc-activity" title="${escapeHtml(cardActivity)}">
+        ${escapeHtml(cardActivity)}
       </div>
 
       ${
@@ -817,6 +881,61 @@ function renderSessionCard(run: MurderRunState, s: SessionState): string {
       </div>
     </div>
   `;
+}
+
+function renderRunAlertBanners(run: MurderRunState): string {
+  const banners: string[] = [];
+
+  if (isStaleRun(run)) {
+    banners.push(`
+      <section class="cc-alert-banner cc-alert-warn" role="status">
+        <div class="cc-alert-title">Stale Historical Run · No Live ACP Process</div>
+        <div class="cc-alert-list">
+          <div class="cc-alert-item">This run was left non-terminal on disk after an earlier exit. Click <strong>Clear Stale Run</strong> in the header to reconcile it.</div>
+        </div>
+      </section>
+    `);
+  }
+
+  const errorItems: Array<{ label: string; message: string }> = [];
+  const seenMessages = new Set<string>();
+  const pushErr = (label: string, raw?: string) => {
+    const msg = raw?.trim();
+    if (!msg) return;
+    const dedupeKey = `${label}:${msg}`;
+    if (seenMessages.has(dedupeKey)) return;
+    seenMessages.add(dedupeKey);
+    errorItems.push({ label, message: msg });
+  };
+
+  if (run.error) pushErr("RUN", run.error);
+  if (run.scout.error) pushErr("SCOUT", run.scout.error);
+  for (const c of run.crows) {
+    if (c.error) {
+      pushErr(c.taskId, c.error);
+    } else if (c.status === "FAILED" || c.status === "BLOCKED") {
+      pushErr(c.taskId, c.report?.result ?? c.lastActivity ?? `Exited with ${c.status}`);
+    }
+  }
+
+  if (errorItems.length > 0) {
+    const title = errorItems.length === 1 ? "Run Error Detected" : `${errorItems.length} Errors / Blockers Detected`;
+    banners.push(`
+      <section class="cc-alert-banner" role="alert">
+        <div class="cc-alert-title">${escapeHtml(title)}</div>
+        <div class="cc-alert-list">
+          ${errorItems
+            .map(
+              (item) =>
+                `<div class="cc-alert-item"><strong>${escapeHtml(item.label)}:</strong> ${escapeHtml(item.message)}</div>`,
+            )
+            .join("")}
+        </div>
+      </section>
+    `);
+  }
+
+  return banners.join("");
 }
 
 function renderUsageStrip(run: MurderRunState | null): string {
@@ -985,9 +1104,21 @@ function renderHeaderControls(): void {
   const run = state.activeRun;
   const statusSlot = document.getElementById("cc-header-status");
   if (statusSlot) {
-    statusSlot.innerHTML = run
-      ? `<span class="${pillClass(run.status)}">${escapeHtml(run.status)}</span>`
-      : "";
+    if (!run) {
+      statusSlot.innerHTML = "";
+    } else if (isStaleRun(run)) {
+      statusSlot.innerHTML = `<span class="cc-pill cc-pill-muted">${escapeHtml(run.status)}</span> <span class="cc-pill cc-pill-warn" title="Orphaned run on disk (no live ACP process)">STALE</span>`;
+    } else {
+      statusSlot.innerHTML = `<span class="${pillClass(run.status, isLiveActiveRun(run))}">${escapeHtml(run.status)}</span>`;
+    }
+  }
+
+  const subtitleEl = document.getElementById("cc-header-subtitle");
+  if (subtitleEl) {
+    subtitleEl.textContent =
+      run?.executionMode === "direct-cold"
+        ? "Master · Direct Cold Murder"
+        : "Master · Scout · Fork · Murder";
   }
 
   const refreshBtn = document.getElementById("cc-refresh-btn") as HTMLButtonElement | null;
@@ -1003,7 +1134,7 @@ function renderHeaderControls(): void {
     const confirming = state.confirmingCancelKey === "ALL";
     cancelAllBtn.textContent = confirming
       ? "Confirm Stop?"
-      : run && run.isLive === false
+      : isStaleRun(run)
         ? "Clear Stale Run"
         : "Stop Murder";
     cancelAllBtn.classList.toggle("cc-btn-confirming", confirming);
@@ -1016,7 +1147,7 @@ function renderHeaderControls(): void {
     } else {
       selectEl.style.display = "";
       selectEl.title = run?.runId ?? "Select Murder run";
-      const fp = `${run?.runId ?? ""}|${state.runs.map((r) => `${r.runId}:${r.status}`).join(",")}`;
+      const fp = `${run?.runId ?? ""}|${state.runs.map((r) => `${r.runId}:${r.status}:${r.isLive ? 1 : 0}`).join(",")}`;
       if (!selectDropdownOpen && fp !== lastRunsOptionFingerprint) {
         lastRunsOptionFingerprint = fp;
         selectEl.innerHTML = state.runs
@@ -1025,6 +1156,9 @@ function renderHeaderControls(): void {
               `<option value="${escapeHtml(r.runId)}" ${r.runId === run?.runId ? "selected" : ""}>${escapeHtml(formatRunOptionLabel(r))}</option>`,
           )
           .join("");
+        if (run?.runId) {
+          selectEl.value = run.runId;
+        }
       }
     }
   }
@@ -1077,7 +1211,7 @@ function render(force = false): void {
       ${renderUsageStrip(null)}
       <div class="cc-empty">
         <h3>No Active Murder Run Yet</h3>
-        <p>Invoke <code>/crowd-control</code> in chat to warm a Scout and fork a parallel Murder of Crows over <code>agy acp</code>.</p>
+        <p>Invoke <code>/crowd-control</code> (Scout + Fork) or <code>/crowd-control-direct</code> (Direct Cold) in chat to launch a parallel Murder of Crows over <code>agy acp</code>.</p>
         <div class="cc-armed-hint"><span class="cc-pulse-dot"></span>Armed &amp; listening for live Scout / Murder runs</div>
       </div>
     `;
@@ -1090,45 +1224,41 @@ function render(force = false): void {
   const avgHit =
     hits.length > 0 ? `${(hits.reduce((a, b) => a + b, 0) / hits.length).toFixed(1)}%` : "—";
   const doneCount = run.crows.filter((c) => c.status === "COMPLETED").length;
-  const hw = computeHotWindow(run);
-  const costEst = estimateMurderCostUsd(run);
-  const displayQuota = resolveDisplayQuota(run);
-  const quotaDelta = computeRunQuotaDelta(run, state.quota);
+  const partialCount = run.crows.filter((c) => c.status === "PARTIAL").length;
+  const failedCount = run.crows.filter(
+    (c) => c.status === "FAILED" || c.status === "BLOCKED" || c.status === "CANCELLED",
+  ).length;
+  const activeCrowCount = run.crows.filter((c) => isRunningSessionStatus(c.status)).length;
 
-  const usageKpiValueHtml =
-    displayQuota && (displayQuota.fiveHour || displayQuota.weekly)
+  const progressSub =
+    failedCount > 0 || partialCount > 0
       ? [
-          displayQuota.fiveHour
-            ? `<span>5h <span style="color: ${quotaToneColor(displayQuota.fiveHour.remainingPct)}">${Math.round(displayQuota.fiveHour.remainingPct)}%</span></span>`
-            : null,
-          displayQuota.weekly
-            ? `<span>Wk <span style="color: ${quotaToneColor(displayQuota.weekly.remainingPct)}">${Math.round(displayQuota.weekly.remainingPct)}%</span></span>`
-            : null,
+          doneCount > 0 ? `${doneCount} ok` : null,
+          partialCount > 0 ? `${partialCount} partial` : null,
+          failedCount > 0 ? `${failedCount} fail` : null,
+          isLiveActiveRun(run) && activeCrowCount > 0 ? `${activeCrowCount} active` : null,
         ]
           .filter(Boolean)
-          .join(`<span class="cc-kpi-sep">·</span>`)
-      : `~$${costEst.usd.toFixed(4)}`;
+          .join(" · ")
+      : isLiveActiveRun(run) && activeCrowCount > 0
+        ? `${activeCrowCount} active · ${run.executionMode === "direct-cold" ? "Cold Crows" : "Forked Crows"}`
+        : run.executionMode === "direct-cold"
+          ? "Parallel cold Crows"
+          : "Parallel forked Crows";
 
-  const usageDeltaText =
-    quotaDelta.fiveHourUsedPct !== null && quotaDelta.fiveHourUsedPct > 0
-      ? ` · -${quotaDelta.fiveHourUsedPct.toFixed(1)}% 5h`
+  const progressValueColor =
+    failedCount > 0
+      ? doneCount === 0 && !isLiveActiveRun(run)
+        ? "var(--cc-danger)"
+        : "var(--cc-warning)"
       : "";
-  const usageKpiSub =
-    displayQuota && (displayQuota.fiveHour || displayQuota.weekly)
-      ? `API sim ~$${costEst.usd.toFixed(4)}${usageDeltaText}`
-      : state.quotaLoading
-        ? `API sim (${costEst.tierLabel}) · syncing /usage...`
-        : `API sim · ${costEst.tierLabel} · Scout ${run.scout.status === "SKIPPED" ? "skipped" : formatNum(run.scout.telemetry.totalInputTokens)}`;
 
-  const usageTooltip = [
-    displayQuota?.fiveHour
-      ? `5h Limit: ${displayQuota.fiveHour.remainingPct.toFixed(1)}% left${displayQuota.fiveHour.resetAt ? ` (${formatResetCountdown(displayQuota.fiveHour.resetAt)})` : ""}`
-      : "5h Limit: unavailable",
-    displayQuota?.weekly
-      ? `Weekly Limit: ${displayQuota.weekly.remainingPct.toFixed(1)}% left${displayQuota.weekly.resetAt ? ` (${formatResetCountdown(displayQuota.weekly.resetAt)})` : ""}`
-      : "Weekly Limit: unavailable",
-    `API Cost Sim: ~$${costEst.usd.toFixed(4)} (${costEst.tierLabel})`,
-  ].join(" | ");
+  const hw = computeHotWindow(run);
+  const costEst = estimateMurderCostUsd(run);
+  const totalTok = costEst.inTok + costEst.cacheTok + costEst.outTok;
+  const runElapsedMs = getRunElapsedMs(run);
+  const tokensSub = `in ${formatNum(costEst.inTok)} · cache ${formatNum(costEst.cacheTok)} · out ${formatNum(costEst.outTok)}`;
+  const tokensTooltip = `Total ${totalTok.toLocaleString()} tokens (${tokensSub}) · Elapsed ${formatDuration(runElapsedMs)}`;
 
   const selectedSession =
     state.selectedSessionId === "scout"
@@ -1196,6 +1326,8 @@ function render(force = false): void {
     run.executionMode === "direct-cold" ? "DIRECT COLD" : "SCOUT + FORK";
 
   mainEl.innerHTML = `
+    ${renderRunAlertBanners(run)}
+
     <section class="cc-kpi-grid">
       <div class="cc-kpi">
         <div class="cc-kpi-label">Murder Profile</div>
@@ -1207,15 +1339,15 @@ function render(force = false): void {
         <div class="cc-kpi-value" style="color: var(--cc-success)">${escapeHtml(avgHit)}</div>
         <div class="cc-kpi-sub">${run.executionMode === "direct-cold" ? "Cold session/new baseline" : "Intra-Crow + Fork KV"}</div>
       </div>
-      <div class="cc-kpi" title="${escapeHtml(usageTooltip)}">
-        <div class="cc-kpi-label">Usage</div>
-        <div class="cc-kpi-value">${usageKpiValueHtml}</div>
-        <div class="cc-kpi-sub" title="${escapeHtml(usageKpiSub)}">${escapeHtml(usageKpiSub)}</div>
+      <div class="cc-kpi" title="${escapeHtml(tokensTooltip)}">
+        <div class="cc-kpi-label">Tokens &amp; Time</div>
+        <div class="cc-kpi-value">${formatNum(totalTok)}<span class="cc-kpi-sep">·</span><span data-run-elapsed="${escapeHtml(run.runId)}">${formatDuration(runElapsedMs)}</span></div>
+        <div class="cc-kpi-sub" title="${escapeHtml(tokensSub)}">${escapeHtml(tokensSub)}</div>
       </div>
       <div class="cc-kpi">
         <div class="cc-kpi-label">Murder Progress</div>
-        <div class="cc-kpi-value">${doneCount} / ${run.crows.length}</div>
-        <div class="cc-kpi-sub">${run.executionMode === "direct-cold" ? "Parallel cold Crows" : "Parallel forked Crows"}</div>
+        <div class="cc-kpi-value"${progressValueColor ? ` style="color: ${progressValueColor}"` : ""}>${doneCount} / ${run.crows.length}</div>
+        <div class="cc-kpi-sub" title="${escapeHtml(progressSub)}">${escapeHtml(progressSub)}</div>
       </div>
     </section>
 
@@ -1392,6 +1524,18 @@ function bindDelegatedEvents(root: HTMLElement): void {
 
     if (state.confirmingCancelKey !== null) {
       clearCancelConfirm(true);
+    }
+  });
+
+  root.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const target = ev.target as HTMLElement | null;
+    if (!target || !target.hasAttribute("data-card-peek") || !state.activeRun) return;
+    ev.preventDefault();
+    const sid = target.getAttribute("data-card-peek");
+    if (sid) {
+      const isNew = state.selectedSessionId !== sid;
+      void loadTranscript(state.activeRun.runId, sid, false, isNew);
     }
   });
 }

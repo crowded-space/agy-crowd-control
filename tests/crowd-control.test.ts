@@ -1,5 +1,6 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 setDefaultTimeout(15_000);
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,7 @@ import { MurderOrchestrator } from "../src/core/orchestrator.js";
 import { RunStore } from "../src/core/run-store.js";
 import { createEmptyTelemetry } from "../src/core/types.js";
 import { parseAgyUsageOutput } from "../src/core/quota.js";
+import { formatInspectReport, parsePositiveIntFlag } from "../src/cli/orchestrate.js";
 import { createCrowdControlMcpServer, MONITOR_URI } from "../src/mcp/server.js";
 import {
   computeInlineNeonBreakevenShare,
@@ -961,5 +963,168 @@ describe("Antigravity Plugin Manifest & Bundle Compliance", () => {
     expect(inlineCost.inlineOrchestratorBounds?.blend50Usd).toBeCloseTo(0.72, 6);
     expect(inlineCost.inlineOrchestratorBounds?.hydrogen100Usd).toBeCloseTo(0.48, 6);
     expect(computeInlineNeonBreakevenShare(0.6, 0.48)).toBeCloseTo(0.25, 6);
+  });
+
+  test("CLI orchestrate validates --limit safely and renders human-readable inspect vs --json", () => {
+    expect(parsePositiveIntFlag(undefined, 20)).toEqual({ value: 20 });
+    expect(parsePositiveIntFlag("12", 20)).toEqual({ value: 12 });
+    expect(parsePositiveIntFlag("999", 20, 500)).toEqual({ value: 500 });
+    const badNaN = parsePositiveIntFlag("abc", 20);
+    expect(badNaN.value).toBe(20);
+    expect(badNaN.warning).toContain("Invalid --limit");
+    const badZero = parsePositiveIntFlag("0", 20);
+    expect(badZero.value).toBe(20);
+    expect(badZero.warning).toContain("Invalid --limit");
+
+    const tmpData = makeTempDir("cc-cli-");
+    try {
+      const store = new RunStore(tmpData);
+      const runId = "murder-20261211-030000-cli1";
+      const { runDir, dashboardPath, acpLogPath } = store.initRunDirectory(runId, tmpData, false);
+      const state = {
+        runId,
+        executionMode: "scout-fork" as const,
+        workspaceDir: tmpData,
+        profile: "Hydrogen;High",
+        resolvedModelId: "gemini-4-hydrogen-high",
+        resolvedThinkingLevel: "high",
+        createdAt: "2026-12-11T03:00:00Z",
+        updatedAt: "2026-12-11T03:01:30Z",
+        status: "PARTIAL" as const,
+        error: "CROW-02 hit a tool error",
+        hygieneChecks: [
+          { law: 1 as const, name: "Model parity", passed: true, severity: "info" as const, detail: "Matched" },
+          { law: 4 as const, name: "Hot KV window", passed: false, severity: "warn" as const, detail: "Past 3 min" },
+        ],
+        scout: {
+          id: "scout",
+          role: "scout" as const,
+          taskId: "SCOUT",
+          title: "Scout Warmup",
+          status: "COMPLETED" as const,
+          durationMs: 4200,
+          ownedFiles: [],
+          touchedFiles: [],
+          toolCalls: [],
+          telemetry: { ...createEmptyTelemetry(), totalInputTokens: 12000, totalOutputTokens: 300 },
+        },
+        crows: [
+          {
+            id: "CROW-01",
+            role: "crow" as const,
+            taskId: "CROW-01",
+            title: "Multi-tool Crow",
+            status: "COMPLETED" as const,
+            durationMs: 18500,
+            ownedFiles: ["src/a.ts"],
+            touchedFiles: ["src/a.ts"],
+            toolCalls: [
+              {
+                id: "t1",
+                title: "read",
+                status: "completed" as const,
+                locations: ["src/a.ts"],
+                startedAt: "2026-12-11T03:00:05Z",
+                updatedAt: "2026-12-11T03:00:06Z",
+              },
+              {
+                id: "t2",
+                title: "edit",
+                status: "completed" as const,
+                locations: ["src/a.ts"],
+                startedAt: "2026-12-11T03:00:07Z",
+                updatedAt: "2026-12-11T03:00:10Z",
+              },
+            ],
+            telemetry: {
+              ...createEmptyTelemetry(),
+              totalInputTokens: 8000,
+              totalCacheReadTokens: 24000,
+              totalOutputTokens: 1200,
+              turn1CacheHitPct: null,
+              overallCacheHitPct: 75.0,
+            },
+            report: {
+              taskId: "CROW-01",
+              status: "COMPLETED" as const,
+              result: "Updated module A",
+              artifacts: ["src/a.ts"],
+              verification: "PASSED" as const,
+              keyFindings: ["Module A clean"],
+              provenance: ["src/a.ts:10-25"],
+              assumptions: [],
+              risksOrGaps: [],
+              nextAction: "NONE",
+              parsedCleanly: true,
+            },
+          },
+          {
+            id: "CROW-02",
+            role: "crow" as const,
+            taskId: "CROW-02",
+            title: "Failing Crow",
+            status: "FAILED" as const,
+            error: "Process exited unexpectedly",
+            ownedFiles: ["src/b.ts"],
+            touchedFiles: [],
+            toolCalls: [],
+            telemetry: createEmptyTelemetry(),
+          },
+        ],
+        runDir,
+        dashboardPath,
+        acpLogPath,
+      };
+      store.saveRunState(state, { immediate: true });
+
+      const report = formatInspectReport(state);
+      expect(report).toContain(`Crowd-Control Run: ${runId} [PARTIAL]`);
+      expect(report).toContain("agg_kv=75.0%");
+      expect(report).toContain("Provenance : src/a.ts:10-25");
+      expect(report).toContain("CROW-02 [FAILED]");
+      expect(report).toContain("[WARN] Law #4 Hot KV window");
+
+      const cliScript = path.join(REPO_ROOT, "dist", "orchestrate.mjs");
+      const inspectHuman = execFileSync(
+        process.execPath,
+        [cliScript, "inspect", runId, "--data-dir", tmpData],
+        { encoding: "utf8", windowsHide: true },
+      );
+      expect(inspectHuman).toContain(`Crowd-Control Run: ${runId} [PARTIAL]`);
+      expect(inspectHuman).toContain("Crows (1/2 completed):");
+
+      const inspectJson = execFileSync(
+        process.execPath,
+        [cliScript, "inspect", runId, "--data-dir", tmpData, "--json"],
+        { encoding: "utf8", windowsHide: true },
+      );
+      expect(JSON.parse(inspectJson).runId).toBe(runId);
+
+      const listOut = execFileSync(
+        process.execPath,
+        [cliScript, "list", "--limit", "abc", "--data-dir", tmpData],
+        { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      expect(listOut).toContain(runId);
+      expect(listOut).toContain("agg_kv=75%");
+    } finally {
+      rmSync(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  test("bundled dist/monitor.html includes Batch 5 & 6 UX, error/stale, and accessibility controls", () => {
+    const html = readFileSync(path.join(REPO_ROOT, "dist", "monitor.html"), "utf8");
+    expect(html).toContain("Confirm Stop?");
+    expect(html).toContain("Clear Stale Run");
+    expect(html).toContain("STALE");
+    expect(html).toContain("Tokens &amp; Time");
+    expect(html).toContain("cc-alert-banner");
+    expect(html).toContain("/crowd-control-direct");
+    expect(html).toContain("cc-copy-peek");
+    expect(html).toContain("cc-expand-peek");
+    expect(html).toContain(":focus-visible");
+    expect(html).toContain("prefers-reduced-motion");
+    expect(html).toContain("color-scheme: light dark");
+    expect(html).toContain('aria-live="polite"');
   });
 });

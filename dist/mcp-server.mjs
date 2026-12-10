@@ -29246,6 +29246,8 @@ class RunStore {
 function buildRunSummaryItem(state) {
   const hits = state.crows.map((c2) => c2.telemetry.turn1CacheHitPct).filter((v2) => typeof v2 === "number");
   const avgHit = hits.length > 0 ? Number((hits.reduce((a, b) => a + b, 0) / hits.length).toFixed(1)) : null;
+  const overallHits = state.crows.map((c2) => c2.telemetry.overallCacheHitPct).filter((v2) => typeof v2 === "number");
+  const avgOverallHit = overallHits.length > 0 ? Number((overallHits.reduce((a, b) => a + b, 0) / overallHits.length).toFixed(1)) : null;
   return {
     runId: state.runId,
     workspaceDir: state.workspaceDir,
@@ -29255,6 +29257,7 @@ function buildRunSummaryItem(state) {
     updatedAt: state.updatedAt,
     crowCount: state.crows.length,
     avgTurn1CacheHitPct: avgHit,
+    avgOverallCacheHitPct: avgOverallHit,
     dashboardPath: state.dashboardPath
   };
 }
